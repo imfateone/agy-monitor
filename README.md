@@ -7,8 +7,9 @@ Antigravity 会话统计、分模型缓存命中分析、上下文占用拆解�
 ## 核心功能
 
 - **底部监控胶囊**
-  - 在聊天输入框下方展示**会话轮步与输出速度（TPS）**、**Token 总量 / 缓存命中率 / 缓存过期状态**和**上下文占用**。模型配额按宿主返回的窗口展示，当前模型缺少额度数据时显示「配额 —」。
-  - 缓存过期根据主会话最近一次模型活动估算。自动档参考 Claude 默认 5 分钟、GPT-5.6+ 默认最短 30 分钟，Gemini 隐式缓存采用插件的 5 分钟参考窗口。支持手动预设 `5m / 10m / 30m / 1h`，可看**剩余倒计时**或**已过时间**，也可关闭。时钟在本地按秒更新。 [Claude 文档](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [OpenAI 文档](https://developers.openai.com/api/docs/guides/prompt-caching) · [Gemini 文档](https://ai.google.dev/gemini-api/docs/caching)
+  - 在聊天输入框下方展示**会话轮步与输出速度（TPS）**、**Token 总量 / 缓存命中率 / 距上次缓存命中**和**上下文占用**。模型配额按宿主返回的窗口展示，当前模型缺少额度数据时显示「配额 —」。
+  - 缓存时间自动档以主会话当前模型最近一次有记录的缓存读取为依据，按关联的本地步骤计时。Antigravity 的公开用量字段报告缓存读写 Token 数，未提供缓存到期时间。设置中的 `5m / 10m / 30m / 1h` 是可选的本地参考窗口。可查看参考倒计时、距上次命中的时间，或关闭显示。 [Antigravity 用量字段](https://antigravity.google/docs/cli/statusline#available-json-fields)
+  - 模型 API 的保留规则因缓存类型而异。Google Cloud 的 Gemini 隐式缓存最长 24 小时，多数更早淘汰。Claude API 默认 5 分钟，可选 1 小时。GPT-5.6 及更新模型的 Responses API 默认最短 30 分钟，也可选最短 12 小时。 [Google Cloud 缓存文档](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/context-cache/context-cache-overview#implicit-caching) · [Claude 缓存文档](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [OpenAI 缓存文档](https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime)
   - 支持 **悬停预览**、**点击固定浮层**、鼠标移开自动收起及按 `Esc` / 点击空白处关闭。
 - **每轮用量胶囊**
   - 自动挂载到每条已完成回复的操作栏右侧（`用量 XXX tok`）；
@@ -26,8 +27,8 @@ Antigravity 会话统计、分模型缓存命中分析、上下文占用拆解�
   - 自动避免主/子会话重复计入，统计缓存命中率、思考/正文输出占比（自动识别未上报思考拆分的模型并提示）、等效费用与缓存节省估算，并按模型独立汇总调用次数、TTFT 与纯流式 TPS；
   - 历史数据库扫描与缓存持久化运行在独立 **Worker 线程** 中，使用单读事务 SQLite WAL 快照与本地时区感知缓存，常规刷新保留已删除会话的历史归档。可见的「用量统计」页每 **15 秒**更新，打开该页或返回前台时立即请求。
 - **右侧「AGY监控」侧边栏与个性化设置**
-  - 「统计总览 / 每轮明细」在可见时每 **1 秒**更新。总览顶部显示模型配额，每 **10 秒**向宿主读取额度，并高亮主会话最近使用的模型池。余额与重置倒计时按宿主返回的窗口展示。「Token 用量」卡片同步显示缓存过期状态，点击可切换倒计时和已过时间。
-  - 支持独立开关底部监控栏、底部配额胶囊、缓存过期显示模式与 TTL 参考预设、每轮用量胶囊、侧边栏配额与费用估算展示，支持 **简体中文 / English** 一键切换，并自适应宿主的深/浅色主题。
+  - 「统计总览 / 每轮明细」在可见时每 **1 秒**更新。总览顶部显示模型配额，每 **10 秒**向宿主读取额度，并高亮主会话最近使用的模型池。余额与重置倒计时按宿主返回的窗口展示。「Token 用量」卡片同步显示缓存时间，选择手动参考窗口后可点击切换显示。
+  - 支持独立开关底部监控栏、底部配额胶囊、缓存时间显示、每轮用量胶囊、侧边栏配额与费用估算展示，支持 **简体中文 / English** 一键切换，并自适应宿主的深/浅色主题。
 - **低开销常驻与稳定性**
   - 实时会话快照采用单遍线性扫表与二分定位，注入器将观察范围收敛至聊天容器并在排序前缓存布局坐标，同时对连续超时的 CDP 连接做退避回收；
   - 侧边栏采用 `AbortController` 超时控制、请求单飞锁、页面隐藏自动暂停轮询及零重排悬浮 Tooltip。

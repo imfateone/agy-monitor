@@ -9,46 +9,50 @@ function formatShortTime(seconds, isEn) {
 
 export function cacheExpiryDisplay(data, nowMs = Date.now()) {
   const { prefs, cacheActivity: activity, session } = data || {};
-  if (prefs?.cacheExpiryMode === 'off' || !Number.isFinite(activity?.atMs) || activity.atMs <= 0) return null;
-  if (session?.modelId && activity.modelId) {
-    if (session.modelId !== activity.modelId) return null;
-  } else if (session?.model && activity.model && modelKey(session.model) !== modelKey(activity.model)) {
-    return null;
-  }
-  const model = [activity.modelId, activity.model].filter(Boolean).join(' ').toLowerCase();
-  let ttl = { '5m': 300, '10m': 600, '30m': 1800, '1h': 3600 }[prefs?.cacheTtlPreset];
-  if (!ttl) {
-    if (model.includes('claude')) ttl = 300;
-    else if (model.includes('gemini')) {
-      const minimum = /gemini[\s_-]*2[._-]5\b/.test(model) ? 2048 : 4096;
-      if (activity.cachedTokens > 0 || activity.promptTokens >= minimum) ttl = 300;
-    } else {
-      const version = model.match(/\bgpt[\s_-]*(\d+)(?:[._-](\d+))?\b/);
-      if (version && (+version[1] >= 6 || (+version[1] === 5 && +version[2] >= 6))
-          && (activity.cachedTokens > 0 || activity.promptTokens >= 1024)) ttl = 1800;
-    }
-  }
-  if (!Number.isFinite(ttl)) return null;
-
+  if (prefs?.cacheExpiryMode === 'off' || !(session?.model || session?.modelId)) return null;
   const isEn = prefs?.language === 'en';
+  const sameModel = session.modelId && activity?.modelId
+    ? session.modelId === activity.modelId
+    : Boolean(session.model && activity?.model && modelKey(session.model) === modelKey(activity.model));
+  if (!sameModel || !(activity.cachedTokens > 0)) {
+    return {
+      text: isEn ? 'No recorded cache hit' : '暂无缓存命中记录',
+      title: isEn ? 'No cache read was recorded for the current model in this session.' : '当前模型在本会话中暂无缓存读取记录。',
+    };
+  }
+  if (!Number.isFinite(activity.atMs) || activity.atMs <= 0) {
+    return {
+      text: isEn ? 'Cache hit time unavailable' : '命中时间未知',
+      title: isEn ? 'A cache read was recorded without a linked step timestamp.' : '这次缓存读取有用量记录，关联步骤缺少时间。',
+    };
+  }
+
+  const windowSeconds = { '5m': 300, '10m': 600, '30m': 1800, '1h': 3600 }[prefs?.cacheTtlPreset];
+  const canSwitch = Number.isFinite(windowSeconds);
+  const showWindow = canSwitch && prefs?.cacheExpiryMode !== 'elapsed';
   const elapsed = Math.max(0, (nowMs - activity.atMs) / 1000);
-  const expired = elapsed >= ttl;
+  const windowEnded = showWindow && elapsed >= windowSeconds;
+  const hitTitle = isEn
+    ? 'Time of the linked local step for the latest recorded cache read. The host does not report cache expiry.'
+    : '按最近一次缓存读取的本地关联步骤计时。宿主未上报缓存到期时间。';
   let text;
-  if (prefs?.cacheExpiryMode === 'elapsed') {
+  if (!showWindow) {
     const time = formatShortTime(Math.floor(elapsed), isEn);
-    text = isEn ? 'Cache age ' + time : '缓存已过 ' + time;
-  } else if (expired) {
-    text = isEn ? 'Cache likely expired' : '缓存预计已过期';
+    text = isEn ? 'Since cache hit ' + time : '距上次缓存命中 ' + time;
+  } else if (windowEnded) {
+    text = isEn ? 'Cache reference window ended' : '缓存参考窗口已结束';
   } else {
-    const time = formatShortTime(Math.ceil(ttl - elapsed), isEn);
-    text = isEn ? 'Cache est. ' + time : '缓存预计剩余 ' + time;
+    const time = formatShortTime(Math.ceil(windowSeconds - elapsed), isEn);
+    text = isEn ? 'Cache reference ' + time : '缓存参考剩余 ' + time;
   }
   return {
     text,
-    expired,
-    title: isEn
-      ? 'Estimated from the latest main-session model activity. Reference window: ' + ttl / 60 + ' min.'
-      : '按主会话最近一次模型活动估算，参考窗口 ' + ttl / 60 + ' 分钟。',
+    canSwitch,
+    windowEnded,
+    ticking: !windowEnded,
+    title: showWindow
+      ? hitTitle + (isEn ? ' Local reference: ' + windowSeconds / 60 + ' min.' : ' 本地参考窗口 ' + windowSeconds / 60 + ' 分钟。')
+      : hitTitle,
   };
 }
 

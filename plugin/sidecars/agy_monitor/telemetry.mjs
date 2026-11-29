@@ -126,13 +126,11 @@ export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
   let sumCached = 0;
   let sumOutput = 0;
   let sumThink = 0;
-  let hasCompletedUsage = hasOutput && retries.length === 0;
   if (retries.length > 0) {
     for (let i = 0; i < retries.length; i++) {
       const info = parsePbMap(retries[i]);
       const counters = parsePbMap(info.get(2)?.[0] || Buffer.alloc(0));
       const finalSuccess = i === retries.length - 1 && !info.get(3)?.[0]?.length && hasOutput;
-      if (finalSuccess) hasCompletedUsage = true;
       const hasRetryCounters = [2, 3, 5, 9, 10].some(k => counters.has(k));
       const u = readUsageFields(finalSuccess && !hasRetryCounters ? usageMap : counters, finalSuccess);
       sumUncached += u.uncached;
@@ -199,7 +197,6 @@ export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
     contextTokens: mainUsage.uncached + mainUsage.cached,
     latestUncached: mainUsage.uncached,
     latestCached: mainUsage.cached,
-    hasCompletedUsage,
     uncached: sumUncached,
     cached: sumCached,
     output: sumOutput,
@@ -261,7 +258,7 @@ function generationStepTime(gen, stepTimes) {
     const time = stepTimes.get(idx);
     if (time && (!startedAtMs || time < startedAtMs)) startedAtMs = time;
   }
-  return startedAtMs || stepTimes.get(gen.lastStepIndex) || null;
+  return startedAtMs;
 }
 
 function addGenerationToTurn(turn, gen) {
@@ -552,7 +549,6 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
   let latestBreakdown = null;
   let latestModel = '';
   let latestModelId = '';
-  let latestCacheActivity = null;
   let prevContextTokens = 0;
   let lastCheckpointIdx = -1;
   const modelMap = new Map();
@@ -597,10 +593,20 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
       latestModel = g.model || g.modelId;
       latestModelId = g.modelId;
     }
-    if (includeTurns && g.startedAtMs && g.contextTokens > 0 && (g.hasCompletedUsage || g.latestCached > 0)) {
-      latestCacheActivity = { atMs: g.startedAtMs, model: g.model, modelId: g.modelId, promptTokens: g.contextTokens, cachedTokens: g.latestCached };
-    }
   }
+
+  // A completed generation can report a cache miss. Only a reported read
+  // proves that this model used a cached prefix at the time of the call.
+  const latestCacheRead = includeTurns && latestModel && parsedGens.findLast(g => {
+    if (g.latestCached <= 0) return false;
+    return latestModelId && g.modelId ? g.modelId === latestModelId : g.model === latestModel;
+  });
+  const latestCacheActivity = latestCacheRead ? {
+    atMs: latestCacheRead.startedAtMs,
+    model: latestCacheRead.model,
+    modelId: latestCacheRead.modelId,
+    cachedTokens: latestCacheRead.latestCached,
+  } : null;
 
   const toolIntervals = [];
   for (const s of parsedSteps) {
@@ -773,7 +779,8 @@ function addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, lat
     }
   }
   for (const gen of snap.parsedGens) {
-    const turn = getActivityTurn(timeline, gen.startedAtMs, launchTurn, fallbackTurn);
+    const atMs = gen.startedAtMs || snap.stepTimes.get(gen.lastStepIndex);
+    const turn = getActivityTurn(timeline, atMs, launchTurn, fallbackTurn);
     if (!turn) continue;
     addGenerationToTurn(turn, gen);
     detailFor(turn).totalTokens += gen.uncached + gen.cached + gen.output;

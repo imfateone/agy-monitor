@@ -421,6 +421,35 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
     assert.equal(snap3.tokens.subagentTotal, expectedSubTok + 400);
     assert.equal(snap3.cacheActivity.atMs, 2000000);
     assert.equal(snap3.cacheActivity.modelId, 'gemini-4-hydrogen');
+
+    const mainWriter = new DatabaseSync(mainPath);
+    try {
+      const insertStep = mainWriter.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)');
+      const insertGen = mainWriter.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+      insertStep.run(9, 15, 3, stepMeta(2010, 2011), null);
+      insertGen.run(4, makeGen({
+        stepIdxs: [9], uncached: 2000, cached: 1000, out: 200, ttftSec: 1, streamSec: 1,
+        model: 'Claude Sonnet 4.6', modelId: 'claude-sonnet-4-6',
+      }));
+      assert.equal(cache.read(mainPath).cacheActivity.atMs, 2010000);
+
+      insertStep.run(10, 15, 3, stepMeta(2020, 2021), null);
+      insertGen.run(5, makeGen({
+        stepIdxs: [10], uncached: 10000, cached: 0, out: 200, ttftSec: 1, streamSec: 1,
+        model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen',
+      }));
+      const afterMiss = cache.read(mainPath);
+      assert.equal(afterMiss.cacheActivity.atMs, 2000000);
+      assert.equal(afterMiss.cacheActivity.cachedTokens, 17000);
+
+      insertGen.run(6, makeGen({
+        stepIdxs: [999], uncached: 2000, cached: 700, out: 200, ttftSec: 1, streamSec: 1,
+        model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen',
+      }));
+      const missingTime = cache.read(mainPath).cacheActivity;
+      assert.equal(missingTime.cachedTokens, 700);
+      assert.equal(missingTime.atMs, null);
+    } finally { mainWriter.close(); }
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
@@ -495,22 +524,40 @@ test('swarm preserves mixed and late worker references, deep descendants, and ol
   }
 });
 
-test('cache expiry estimates follow the main model and quotas match explicit pool members', () => {
+test('cache time uses recorded reads and explicit reference windows', () => {
   const atMs = 100000;
   const model = { model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen-tiered-xhigh' };
-  const payload = { session: model, cacheActivity: { ...model, atMs, promptTokens: 4096 } };
-  assert.match(cacheExpiryDisplay(payload, atMs + 1000).text, /4:59/);
-  assert.equal(cacheExpiryDisplay(payload, atMs + 300000).expired, true);
+  const payload = { session: model, cacheActivity: { ...model, atMs, cachedTokens: 4096 } };
+  assert.equal(cacheExpiryDisplay(payload, atMs + 1000).text, '距上次缓存命中 0:01');
+  assert.equal(cacheExpiryDisplay(payload, atMs + 300000).windowEnded, false);
   assert.equal(cacheExpiryDisplay({ ...payload, prefs: { cacheExpiryMode: 'off' } }, atMs), null);
-  assert.equal(cacheExpiryDisplay({ ...payload, session: { modelId: 'claude-sonnet-4-6' } }, atMs), null);
-  assert.match(cacheExpiryDisplay({
-    cacheActivity: { atMs, model: 'GPT-5.6', promptTokens: 1024 },
-    prefs: { language: 'en' },
-  }, atMs).text, /30:00/);
-  assert.match(cacheExpiryDisplay({
-    cacheActivity: { atMs, model: 'Unrecognized' },
-    prefs: { cacheTtlPreset: '10m', cacheExpiryMode: 'elapsed' },
-  }, atMs + 123000).text, /2:03/);
+  assert.equal(cacheExpiryDisplay({ ...payload, session: { modelId: 'claude-sonnet-4-6' } }, atMs).text, '暂无缓存命中记录');
+  assert.equal(cacheExpiryDisplay({
+    ...payload, cacheActivity: { ...model, atMs: null, cachedTokens: 4096 },
+  }, atMs).text, '命中时间未知');
+  for (const label of ['Gemini 4 Hydrogen', 'Claude Sonnet 4.6', 'GPT-5.6']) {
+    const session = { model: label };
+    const prefs = { language: 'en' };
+    assert.equal(cacheExpiryDisplay({
+      session, prefs, cacheActivity: { ...session, atMs, promptTokens: 10000, cachedTokens: 0 },
+    }, atMs).text, 'No recorded cache hit');
+    assert.equal(cacheExpiryDisplay({
+      session, prefs, cacheActivity: { ...session, atMs, cachedTokens: 5000 },
+    }, atMs + 1861000).text, 'Since cache hit 31:01');
+  }
+  const manual = { ...payload, prefs: { cacheTtlPreset: '10m' } };
+  assert.equal(cacheExpiryDisplay(manual, atMs + 1000).text, '缓存参考剩余 9:59');
+  const pastWindow = cacheExpiryDisplay(manual, atMs + 600000);
+  assert.equal(pastWindow.text, '缓存参考窗口已结束');
+  assert.equal(pastWindow.windowEnded, true);
+  assert.equal(pastWindow.ticking, false);
+  assert.equal(cacheExpiryDisplay({
+    ...payload, prefs: { cacheTtlPreset: '10m', cacheExpiryMode: 'elapsed' },
+  }, atMs + 123000).text, '距上次缓存命中 2:03');
+});
+
+test('quotas match explicit pool members', () => {
+  const model = { model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen-tiered-xhigh' };
   const gemini = { displayName: 'Gemini Models', description: 'Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash' };
   const thirdParty = { displayName: 'Claude and GPT models', models: ['Claude Sonnet 4.6', 'GPT-OSS 120B'] };
   assert.equal(matchQuotaGroup([gemini, thirdParty], model), gemini);
@@ -1190,7 +1237,7 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   const monitoring = {
     ...sampleData,
     session: { ...sampleData.session, ...model },
-    cacheActivity: { ...model, atMs: now, promptTokens: 4096 },
+    cacheActivity: { ...model, atMs: now, cachedTokens: 4096 },
     quotaGroups: [{
       displayName: 'Gemini',
       description: 'Models within this group: Gemini 4 Hydrogen',
@@ -1203,18 +1250,18 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   ctx.__agyMonitorDeck.apply(monitoring, ctx.location.pathname, 123456);
   const clock = footerHost.shadowRoot.querySelector('[data-v="cache-clock"]');
   const quota = footerHost.shadowRoot.querySelector('[data-k="quota"]');
-  assert.match(clock.textContent, /5:00/);
+  assert.equal(clock.textContent, '距上次缓存命中 0:00');
   assert.equal(quota.hidden, false);
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '5h 50% · 周 95%');
   now += 1000;
   footerTick();
-  assert.match(clock.textContent, /4:59/);
+  assert.equal(clock.textContent, '距上次缓存命中 0:01');
   ctx.__agyMonitorDeck.apply({
     ...monitoring, session: { ...sampleData.session, model: 'Gemini 4 Neon', modelId: 'gemini-4-neon' },
   }, ctx.location.pathname, 123456);
   assert.equal(quota.hidden, false);
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '配额 —');
-  assert.equal(clock.hidden, true);
+  assert.equal(clock.textContent, '暂无缓存命中记录');
   ctx.__agyMonitorDeck.apply({
     ...monitoring, prefs: { ...monitoring.prefs, showQuotaInFooter: false, cacheExpiryMode: 'off' },
   }, ctx.location.pathname, 123456);

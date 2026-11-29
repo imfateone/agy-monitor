@@ -778,8 +778,8 @@ function installRuntime(ownerTs, codeHash) {
       if (reading) {
         if (cacheClock.textContent !== reading.text) cacheClock.textContent = reading.text;
         if (cacheClock.title !== reading.title) cacheClock.title = reading.title;
-        const expired = String(reading.expired);
-        if (cacheClock.dataset.expired !== expired) cacheClock.dataset.expired = expired;
+        const windowEnded = String(Boolean(reading.windowEnded));
+        if (cacheClock.dataset.windowEnded !== windowEnded) cacheClock.dataset.windowEnded = windowEnded;
       }
     }
     if (document.hidden) {
@@ -791,7 +791,7 @@ function installRuntime(ownerTs, codeHash) {
       const card = document.getElementById('agy-monitor-popover-host')?.shadowRoot?.querySelector('.agm-card');
       if (card && !card.hidden) updateQuotaResetTimes(card, state.lastData?.prefs?.language === 'en');
     }
-    const needsClock = (cacheClock && reading && (!reading.expired || state.lastData?.prefs?.cacheExpiryMode === 'elapsed'))
+    const needsClock = (cacheClock && reading?.ticking)
       || quotaBuckets.some(bucket => Number.isFinite(bucket.resetAtMs));
     if (needsClock && !clockTimer) clockTimer = setInterval(updateFooterClocks, 1000);
     if (!needsClock && clockTimer) {
@@ -869,7 +869,7 @@ function installRuntime(ownerTs, codeHash) {
         .agm-pill [data-v="ring"] { display: inline-flex; align-items: center; justify-content: center; line-height: 0; flex-shrink: 0; }
         .agm-pill[hidden], [data-v="cache-clock"][hidden] { display: none; }
         [data-v="cache-clock"]::before { content: '·'; margin-right: 5px; }
-        [data-v="cache-clock"][data-expired="true"] { color: light-dark(#92400e, #fbbf24); }
+        [data-v="cache-clock"][data-window-ended="true"] { color: light-dark(#92400e, #fbbf24); }
       `;
       const strip = document.createElement('div');
       strip.className = 'agm-strip';
