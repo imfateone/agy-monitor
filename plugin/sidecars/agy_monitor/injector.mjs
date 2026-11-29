@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getClientFormattersScript } from './pb.mjs';
+import { getMonitorDisplayScript } from './monitor_display.mjs';
 
 const INTERVAL_MS = 1000;
 const INSTANCE_TS = Date.now();
@@ -126,6 +127,10 @@ function installRuntime(ownerTs, codeHash) {
     matchedTurnFooters: 0,
     footerMounted: false,
   };
+  let clockTimer = null;
+  let cacheClock = null;
+  let quotaGroup = null;
+  let quotaBuckets = [];
 
   const FONT_STACK = '"Source Han Sans CN", "思源黑体 CN", "Source Han Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", Arial, sans-serif';
 
@@ -749,12 +754,67 @@ function installRuntime(ownerTs, codeHash) {
     }
   }
 
+  function buildQuotaCardHtml(d) {
+    const isEn = d.prefs?.language === 'en';
+    if (!quotaBuckets.length) {
+      const text = isEn ? 'No quota was reported for this model.' : '宿主未上报当前模型的额度。';
+      return `<div class="agm-row"><span class="agm-row-k">${text}</span></div>`;
+    }
+    const rows = quotaBuckets.map(bucket => {
+      const reset = Number.isFinite(bucket.resetAtMs)
+        ? `<div class="agm-row"><span class="agm-row-k" data-quota-reset="${bucket.resetAtMs}">${esc(quotaResetDisplay(bucket.resetAtMs, isEn))}</span></div>`
+        : '';
+      return `<div class="agm-row"><span class="agm-row-k">${esc(bucket.label)}</span><span class="agm-row-v">${bucket.pct}%</span></div>
+        <div class="agm-bar"><span style="width:${bucket.pct}%;background:${contextColor(100 - bucket.pct)}"></span></div>${reset}`;
+    }).join('');
+    return `<div class="agm-ctx-head"><span class="agm-ctx-title">${esc(quotaGroup.displayName || (isEn ? 'Model quota' : '模型配额'))}</span></div>
+      <div class="agm-rows">${rows}</div>`;
+  }
+
+  function updateFooterClocks() {
+    const reading = cacheExpiryDisplay(state.lastData);
+    if (cacheClock) {
+      if (cacheClock.hidden !== !reading) cacheClock.hidden = !reading;
+      if (reading) {
+        if (cacheClock.textContent !== reading.text) cacheClock.textContent = reading.text;
+        if (cacheClock.title !== reading.title) cacheClock.title = reading.title;
+        const expired = String(reading.expired);
+        if (cacheClock.dataset.expired !== expired) cacheClock.dataset.expired = expired;
+      }
+    }
+    if (document.hidden) {
+      if (clockTimer) clearInterval(clockTimer);
+      clockTimer = null;
+      return;
+    }
+    if (activeAnchor?.dataset.k === 'quota') {
+      const card = document.getElementById('agy-monitor-popover-host')?.shadowRoot?.querySelector('.agm-card');
+      if (card && !card.hidden) updateQuotaResetTimes(card, state.lastData?.prefs?.language === 'en');
+    }
+    const needsClock = (cacheClock && reading && (!reading.expired || state.lastData?.prefs?.cacheExpiryMode === 'elapsed'))
+      || quotaBuckets.some(bucket => Number.isFinite(bucket.resetAtMs));
+    if (needsClock && !clockTimer) clockTimer = setInterval(updateFooterClocks, 1000);
+    if (!needsClock && clockTimer) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  }
+
+  function clearFooterClocks() {
+    if (clockTimer) clearInterval(clockTimer);
+    clockTimer = null;
+    cacheClock = null;
+    quotaGroup = null;
+    quotaBuckets = [];
+  }
+
   function renderFooterStrip(d) {
     const surfaceComposer = document.querySelector('.surface-composer');
     const composerFooter = document.querySelector('.agy-composer-footer');
     const targetParent = surfaceComposer?.parentElement || composerFooter?.parentElement;
     if (!targetParent) {
       state.footerMounted = false;
+      clearFooterClocks();
       restoreOuterPad();
       return;
     }
@@ -763,6 +823,7 @@ function installRuntime(ownerTs, codeHash) {
     let host = document.getElementById('agy-monitor-footer-host');
     if (!enabled) {
       host?.remove();
+      clearFooterClocks();
       restoreOuterPad();
       return;
     }
@@ -806,18 +867,23 @@ function installRuntime(ownerTs, codeHash) {
         }
         .agm-pill svg { display: block; width: 13.5px; height: 13.5px; flex-shrink: 0; opacity: 0.85; }
         .agm-pill [data-v="ring"] { display: inline-flex; align-items: center; justify-content: center; line-height: 0; flex-shrink: 0; }
+        .agm-pill[hidden], [data-v="cache-clock"][hidden] { display: none; }
+        [data-v="cache-clock"]::before { content: '·'; margin-right: 5px; }
+        [data-v="cache-clock"][data-expired="true"] { color: light-dark(#92400e, #fbbf24); }
       `;
       const strip = document.createElement('div');
       strip.className = 'agm-strip';
       strip.innerHTML = `
         <button type="button" class="agm-pill" data-k="session">${SVG_GAUGE}<span data-v="session"></span></button>
-        <button type="button" class="agm-pill" data-k="tokens">${SVG_DB}<span data-v="tokens"></span></button>
+        <button type="button" class="agm-pill" data-k="tokens">${SVG_DB}<span data-v="tokens"></span><span data-v="cache-clock" hidden></span></button>
         <button type="button" class="agm-pill" data-k="context"><span data-v="ring"></span><span data-v="context"></span></button>
+        <button type="button" class="agm-pill" data-k="quota" hidden><span data-v="quota"></span></button>
       `;
       shadow.append(style, strip);
       bindCardInteractions(strip.querySelector('[data-k="session"]'), (tab) => buildSessionCardHtml(state.lastData, tab));
       bindCardInteractions(strip.querySelector('[data-k="tokens"]'), (tab) => buildTokensCardHtml(state.lastData, tab));
       bindCardInteractions(strip.querySelector('[data-k="context"]'), () => buildContextCardHtml(state.lastData));
+      bindCardInteractions(strip.querySelector('[data-k="quota"]'), () => buildQuotaCardHtml(state.lastData));
     }
     const anchorNode = surfaceComposer || composerFooter;
     if (anchorNode && anchorNode.nextElementSibling !== host) {
@@ -856,6 +922,27 @@ function installRuntime(ownerTs, codeHash) {
     const cText = `${pct}%`;
     if (cEl.textContent !== cText) cEl.textContent = cText;
 
+    const isEn = d.prefs?.language === 'en';
+    const showQuota = d.prefs?.showQuotaInFooter !== false && !d.cloudPaygo
+      && Boolean(d.quotaGroups?.length && (s.model || s.modelId));
+    quotaGroup = showQuota ? matchQuotaGroup(d.quotaGroups, s) : null;
+    quotaBuckets = parseQuotaBuckets(quotaGroup?.buckets, isEn);
+    const quotaPill = strip.querySelector('[data-k="quota"]');
+    quotaPill.hidden = !showQuota;
+    if (quotaPill.hidden && activeAnchor === quotaPill) closeCard();
+    if (!quotaPill.hidden) {
+      quotaPill.title = quotaBuckets.length
+        ? quotaGroup.displayName || ''
+        : isEn ? 'No quota was reported for this model.' : '宿主未上报当前模型的额度。';
+      const quotaText = quotaBuckets.length
+        ? quotaBuckets.map(bucket => `${bucket.label} ${bucket.pct}%`).join(' · ')
+        : isEn ? 'Quota —' : '配额 —';
+      const quotaEl = strip.querySelector('[data-v="quota"]');
+      if (quotaEl.textContent !== quotaText) quotaEl.textContent = quotaText;
+    }
+    cacheClock = strip.querySelector('[data-v="cache-clock"]');
+    updateFooterClocks();
+
     // Refresh pinned popover if open on footer strip
     if (pinnedAnchor && host.shadowRoot.contains(pinnedAnchor)) {
       const k = pinnedAnchor.dataset.k;
@@ -863,7 +950,7 @@ function installRuntime(ownerTs, codeHash) {
         ? buildSessionCardHtml(d, activeSubTab)
         : k === 'tokens'
           ? buildTokensCardHtml(d, activeSubTab)
-          : buildContextCardHtml(d);
+          : k === 'quota' ? buildQuotaCardHtml(d) : buildContextCardHtml(d);
       const card = document.getElementById('agy-monitor-popover-host')?.shadowRoot?.querySelector('.agm-card');
       if (card && !card.hidden) setCardContent(card, html);
     }
@@ -1072,6 +1159,7 @@ function installRuntime(ownerTs, codeHash) {
     };
   }
 
+  document.addEventListener('visibilitychange', updateFooterClocks);
   globalThis.__agyMonitorDeck = {
     owner: ownerTs,
     hash: codeHash,
@@ -1100,6 +1188,8 @@ function installRuntime(ownerTs, codeHash) {
       return true;
     },
     dispose() {
+      clearFooterClocks();
+      document.removeEventListener('visibilitychange', updateFooterClocks);
       domObs.disconnect();
       document.removeEventListener('scroll', scheduleRender, true);
       if (throttleTimer) clearTimeout(throttleTimer);
@@ -1119,6 +1209,7 @@ function installRuntime(ownerTs, codeHash) {
 export function buildRuntimeBundle(owner = INSTANCE_TS) {
   const sharedSource = [
     getClientFormattersScript(),
+    getMonitorDisplayScript(),
     parseRelativeAgeMs.toString(),
     matchTurnBarsToCompleted.toString(),
   ].join('\n');
@@ -1157,7 +1248,7 @@ export function startMonitorInjector(getPayload, options = {}) {
 
   const connect = async target => {
     const ws = new WebSocket(target.webSocketDebuggerUrl);
-    const entry = { ws, pending: new Map(), nextId: 1, lastPayload: '', lastPath: '', consecutiveTimeouts: 0 };
+    const entry = { ws, pending: new Map(), nextId: 1, lastPayload: '', lastRevision: '', lastPath: '', consecutiveTimeouts: 0 };
     await new Promise((resolve, reject) => {
       const fail = msg => { clearTimeout(timer); retire(entry, target.id); reject(new Error(msg)); };
       const timer = setTimeout(() => fail('ws timeout'), 3000);
@@ -1292,6 +1383,7 @@ export function startMonitorInjector(getPayload, options = {}) {
             if (installed === 'superseded') { await stop(); process.exit(0); return; }
             if (!installed || stopped) continue;
             entry.lastPayload = '';
+            entry.lastRevision = '';
             st = await evaluate(entry, `globalThis.__agyMonitorDeck?.readState(${owner},${wantSampleArg})??null`, target.id);
           }
           if (!st || st.owner !== owner || !st.hasFooter) {
@@ -1305,12 +1397,17 @@ export function startMonitorInjector(getPayload, options = {}) {
             pagesReport.push({ url: String(target.url || '').split('?')[0].slice(0, 120), st });
             continue;
           }
+          if (data.revision && entry.lastRevision === data.revision && entry.lastPath === st.path && st.hasData) {
+            if (diagEnabled) pagesReport.push({ url: String(target.url || '').split('?')[0].slice(0, 120), st });
+            continue;
+          }
           const json = JSON.stringify(data);
           if (entry.lastPayload !== json || entry.lastPath !== st.path || !st.hasData) {
             const ok = await evaluate(entry, `globalThis.__agyMonitorDeck?.apply(${json},${JSON.stringify(st.path)},${owner})??false`, target.id);
             if (ok === 'superseded') { await stop(); process.exit(0); return; }
             if (ok) {
-              entry.lastPayload = json;
+              entry.lastPayload = data.revision ? '' : json;
+              entry.lastRevision = data.revision;
               entry.lastPath = st.path;
               st = await evaluate(entry, `globalThis.__agyMonitorDeck?.readState(${owner},${wantSampleArg})??null`, target.id);
               if (Number.isFinite(st?.matchedTurnFooters)) matchedTurnFooters = st.matchedTurnFooters;

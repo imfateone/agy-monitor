@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fmtCompact, fmtDur, fmtExact, fmtPct, fmtTps, esc } from '../sidecars/agy_monitor/pb.mjs';
 import { buildConversationTelemetry, createSnapshotCache, mergeIntervalsSec, parseGenRow } from '../sidecars/agy_monitor/telemetry.mjs';
 import { normalizeSettings, createSettingsStore } from '../sidecars/agy_monitor/settings.mjs';
+import { cacheExpiryDisplay, matchQuotaGroup, parseQuotaBuckets } from '../sidecars/agy_monitor/monitor_display.mjs';
 import { buildRuntimeBundle, matchTurnBarsToCompleted, parseRelativeAgeMs, startMonitorInjector } from '../sidecars/agy_monitor/injector.mjs';
 import { renderSidebarHtml } from '../sidecars/agy_monitor/ui.mjs';
 import { createTelemetryController, EMPTY_DATA } from '../sidecars/agy_monitor/server.mjs';
@@ -339,10 +340,10 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
     // Turn 0 is historical (Turn 1 exists), so even if grandchild is active, Turn 0 stays completed=true!
     const t0 = snap1.turns[0];
     assert.equal(t0.compactionsCount, 1);
-    assert.equal(t0.subagentCount, 2); // Child + Grandchild (compChild had launchedAtStep=-1)
-    assert.equal(t0.subagentTokens, 3300);
-    assert.equal(t0.subagentSteps, 4);
-    assert.equal(t0.stepsCount, 10); // 6 main + 4 child/grandchild
+    assert.equal(t0.subagentCount, 3); // Child, grandchild, and the child recovered from compaction.
+    assert.equal(t0.subagentTokens, 3850);
+    assert.equal(t0.subagentSteps, 5);
+    assert.equal(t0.stepsCount, 11);
     assert.equal(t0.completed, true);
 
     // Latest Turn 1 DOES wait for its active swarm worker (swarmB)
@@ -356,6 +357,7 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
         ['Gemini 4 Neon (XHigh)', 1],
         ['Gemini 4 Hydrogen (XHigh)', 2],
         ['Orchestrator (Neon)', 1],
+        ['Gemini 4 Hydrogen (High)', 1],
         ['Gemini 4 Flash', 1],
       ],
     );
@@ -403,9 +405,122 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
     assert.notEqual(snap2, snap1);
     assert.equal(snap2.session.isStreaming, false);
     assert.equal(snap2.turns[1].completed, true);
+
+    // Reused agents can accumulate usage after the main conversation advances.
+    const reused = new DatabaseSync(join(dir, `${childId}.db`));
+    reused.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)').run(2, 15, 3, stepMeta(2003, 2005), null);
+    reused.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(1, makeGen({
+      stepIdxs: [2], uncached: 300, cached: 50, out: 50, ttftSec: 1, streamSec: 1,
+      model: 'Orchestrator (Neon)', modelId: 'gemini-pro-orchestrator-neon',
+    }));
+    reused.close();
+    const snap3 = cache.read(mainPath);
+    assert.equal(snap3.turns[0].subagentTokens, 3850);
+    assert.equal(snap3.turns[1].subagentTokens, 1000);
+    assert.equal(snap3.turns[1].subagents.find(x => x.id === childId).totalTokens, 400);
+    assert.equal(snap3.tokens.subagentTotal, expectedSubTok + 400);
+    assert.equal(snap3.cacheActivity.atMs, 2000000);
+    assert.equal(snap3.cacheActivity.modelId, 'gemini-4-hydrogen');
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
+});
+
+test('swarm preserves mixed and late worker references, deep descendants, and older compactions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-swarm-'));
+  const id = n => 'abcdefab-1234-4123-8123-' + String(n).padStart(12, '0');
+  const worker = n => fieldBytes(2, fieldBytes(3, fieldBytes(9, fieldBytes(5, fieldBytes(1, id(n))))));
+  const compact = n => fieldBytes(30, fieldBytes(20, fieldBytes(5, fieldBytes(1, id(n)))));
+  const stepMeta = (time, tool) => Buffer.concat([fieldBytes(1, tsPb(time)), ...(tool ? [fieldBytes(4, fieldBytes(2, tool))] : [])]);
+  const gen = (idx, count) => makeGen({ stepIdxs: [idx], uncached: count, cached: 0, out: 0, ttftSec: 1, streamSec: 1, model: 'Model', modelId: 'model' });
+  function addDb(n, rows, tokens = 0, trajectoryId = id(n)) {
+    const path = join(dir, id(n) + '.db');
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`
+        CREATE TABLE trajectory_meta(trajectory_id TEXT,cascade_id TEXT);
+        CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,metadata BLOB,step_payload BLOB);
+        CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+      `);
+      db.prepare('INSERT INTO trajectory_meta VALUES (?,?)').run(trajectoryId, id(n));
+      const insert = db.prepare('INSERT INTO steps VALUES (?,?,?,?,?)');
+      for (const row of rows) insert.run(...row);
+      if (tokens) db.prepare('INSERT INTO gen_metadata VALUES (?,?)').run(0, gen(1, tokens));
+      return path;
+    } finally { db.close(); }
+  }
+  try {
+    const root = addDb(1, [
+      [0, 14, 3, stepMeta(1000), null],
+      [1, 15, 3, stepMeta(1000), null],
+      [2, 132, 3, stepMeta(1001, 'swarm'), fieldBytes(140, Buffer.concat([fieldBytes(8, id(9) + ' ' + id(3)), worker(2)]))],
+      [3, 23, 3, stepMeta(1005), compact(8)],
+      [4, 23, 3, stepMeta(1010), null],
+    ]);
+    addDb(2, [[1, 15, 3, stepMeta(1002), null]], 10);
+    addDb(8, [[1, 15, 3, stepMeta(1004), null]], 40);
+    const cache = createSnapshotCache(buildConversationTelemetry);
+    assert.equal(cache.read(root).tokens.subagentTotal, 50);
+
+    for (let n = 3; n <= 7; n++) {
+      addDb(n, [
+        [1, 15, n === 7 ? 1 : 3, stepMeta(1003), null],
+        [2, 132, 3, stepMeta(1003, 'swarm'), fieldBytes(140, worker(n === 7 ? 1 : n + 1))],
+      ], 20, n === 3 ? id(9) : id(n));
+    }
+    const snap = cache.read(root);
+    assert.equal(snap.session.subagentCount, 7);
+    assert.equal(snap.tokens.subagentTotal, 150);
+    assert.equal(snap.turns[0].subagentTokens, 150);
+    assert.equal(snap.session.isStreaming, true);
+    assert.equal(snap.turns[0].completed, false);
+    assert.equal(snap.subagents.find(x => x.id === id(7)).depth, 5);
+
+    let writeOnce = true;
+    const interleaved = createSnapshotCache((path, track, readChild) => {
+      const data = buildConversationTelemetry(path, track, readChild);
+      if (writeOnce) {
+        writeOnce = false;
+        const child = new DatabaseSync(join(dir, id(2) + '.db'));
+        try { child.prepare('UPDATE gen_metadata SET data=? WHERE idx=0').run(gen(1, 25)); }
+        finally { child.close(); }
+      }
+      return data;
+    });
+    assert.equal(interleaved.read(root).tokens.subagentTotal, 150);
+    assert.equal(interleaved.read(root).tokens.subagentTotal, 165);
+    assert.equal(interleaved.read(root).tokens.subagentTotal, 165);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('cache expiry estimates follow the main model and quotas match explicit pool members', () => {
+  const atMs = 100000;
+  const model = { model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen-tiered-xhigh' };
+  const payload = { session: model, cacheActivity: { ...model, atMs, promptTokens: 4096 } };
+  assert.match(cacheExpiryDisplay(payload, atMs + 1000).text, /4:59/);
+  assert.equal(cacheExpiryDisplay(payload, atMs + 300000).expired, true);
+  assert.equal(cacheExpiryDisplay({ ...payload, prefs: { cacheExpiryMode: 'off' } }, atMs), null);
+  assert.equal(cacheExpiryDisplay({ ...payload, session: { modelId: 'claude-sonnet-4-6' } }, atMs), null);
+  assert.match(cacheExpiryDisplay({
+    cacheActivity: { atMs, model: 'GPT-5.6', promptTokens: 1024 },
+    prefs: { language: 'en' },
+  }, atMs).text, /30:00/);
+  assert.match(cacheExpiryDisplay({
+    cacheActivity: { atMs, model: 'Unrecognized' },
+    prefs: { cacheTtlPreset: '10m', cacheExpiryMode: 'elapsed' },
+  }, atMs + 123000).text, /2:03/);
+  const gemini = { displayName: 'Gemini Models', description: 'Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash' };
+  const thirdParty = { displayName: 'Claude and GPT models', models: ['Claude Sonnet 4.6', 'GPT-OSS 120B'] };
+  assert.equal(matchQuotaGroup([gemini, thirdParty], model), gemini);
+  assert.equal(matchQuotaGroup([gemini, thirdParty], { model: 'Claude Sonnet 4.6 (Thinking)' }), thirdParty);
+  assert.equal(matchQuotaGroup([gemini, thirdParty], { model: 'Gemini 4 Argon' }), null);
+  const buckets = parseQuotaBuckets([
+    { window: 'weekly', remainingFraction: 0.43 },
+    { bucketId: '3p-5h', resetTime: '2026-11-29T10:00:00Z' },
+  ], false);
+  assert.deepEqual(buckets.map(({ label, pct }) => [label, pct]), [['5h', 0], ['周', 43]]);
 });
 
 test('parseGenRow accumulates failed retries while preserving final active context split', () => {
@@ -843,6 +958,8 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
     scan(body);
     return found;
   })();
+  let now = Date.now();
+  let footerTick = null;
   const ctx = vm.createContext({
     globalThis: null,
     location: { pathname: '/c/11111111-1111-1111-1111-111111111111', href: 'https://127.0.0.1:5000/c/11111111-1111-1111-1111-111111111111' },
@@ -863,6 +980,9 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
     MutationObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: (fn) => 1,
     cancelAnimationFrame() {},
+    Date: class extends Date { static now() { return now; } },
+    setInterval(fn) { footerTick = fn; return 1; },
+    clearInterval() { footerTick = null; },
     setTimeout,
     clearTimeout,
   });
@@ -1065,6 +1185,42 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   assert.ok(footerHost.shadowRoot.querySelector('[data-k="context"]').style.color.includes('hsl(84,'));
   assert.ok(footerHost.shadowRoot.querySelector('[data-v="ring"]').innerHTML.includes('hsl(84,'));
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="ring"]').innerHTML.includes('#ef4444'), false);
+
+  const model = { model: 'Gemini 4 Hydrogen (High)', modelId: 'gemini-4-hydrogen' };
+  const monitoring = {
+    ...sampleData,
+    session: { ...sampleData.session, ...model },
+    cacheActivity: { ...model, atMs: now, promptTokens: 4096 },
+    quotaGroups: [{
+      displayName: 'Gemini',
+      description: 'Models within this group: Gemini 4 Hydrogen',
+      buckets: [
+        { window: 'weekly', remainingFraction: 0.95, resetTime: new Date(now + 3600000).toISOString() },
+        { window: '5h', remainingFraction: 0.5 },
+      ],
+    }],
+  };
+  ctx.__agyMonitorDeck.apply(monitoring, ctx.location.pathname, 123456);
+  const clock = footerHost.shadowRoot.querySelector('[data-v="cache-clock"]');
+  const quota = footerHost.shadowRoot.querySelector('[data-k="quota"]');
+  assert.match(clock.textContent, /5:00/);
+  assert.equal(quota.hidden, false);
+  assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '5h 50% · 周 95%');
+  now += 1000;
+  footerTick();
+  assert.match(clock.textContent, /4:59/);
+  ctx.__agyMonitorDeck.apply({
+    ...monitoring, session: { ...sampleData.session, model: 'Gemini 4 Neon', modelId: 'gemini-4-neon' },
+  }, ctx.location.pathname, 123456);
+  assert.equal(quota.hidden, false);
+  assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '配额 —');
+  assert.equal(clock.hidden, true);
+  ctx.__agyMonitorDeck.apply({
+    ...monitoring, prefs: { ...monitoring.prefs, showQuotaInFooter: false, cacheExpiryMode: 'off' },
+  }, ctx.location.pathname, 123456);
+  assert.equal(quota.hidden, true);
+  assert.equal(clock.hidden, true);
+  assert.equal(footerTick, null);
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="ring"]').innerHTML.includes('#f59e0b'), false);
 
   // Verify sidebar HTML + embedded JS script compiles cleanly with zero syntax errors
@@ -1089,8 +1245,11 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   assert.ok(html.includes('turn.avgTtftSec'));
   assert.ok(html.includes('turn.tps'));
   assert.ok(html.includes('parseQuotaBuckets'));
-  assert.ok(html.includes('fmtQuotaReset'));
-  assert.ok(html.includes('q-pills'));
+  assert.ok(html.includes('quotaResetDisplay'));
+  assert.ok(html.includes('quota-meter'));
+  assert.ok(html.includes('data-cache-clock'));
+  assert.ok(html.includes("qs.set('since', lastTelemetryKey)"));
+  assert.ok(!html.includes('?force=1'));
   const scriptBody = html.match(/<script>([\s\S]*)<\/script>/)?.[1];
   assert.ok(scriptBody);
   new vm.Script(scriptBody);
@@ -1098,6 +1257,33 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   ctx.__agyMonitorDeck.dispose();
   assert.equal(byId('agy-monitor-layout-style'), null);
   assert.equal(outer.hasAttribute('data-agy-pad'), false);
+});
+
+test('usage worker refreshes after its first snapshot and reuses unchanged history', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-usage-refresh-'));
+  const nowMs = new Date(2026, 10, 29, 9).getTime();
+  const db = new DatabaseSync(join(dir, 'worker.db'));
+  const collector = createAsyncUsageStatsCollector({ convDir: dir, cacheFile: join(dir, 'usage.json'), staleMs: 0 });
+  try {
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY,metadata BLOB); CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);');
+    db.prepare('INSERT INTO steps VALUES (?,?)').run(0, fieldBytes(1, tsPb(nowMs / 1000)));
+    const gen = count => makeGen({ stepIdxs: [0], uncached: count, cached: 0, out: 1, ttftSec: 1, streamSec: 1, model: 'Model', modelId: 'model' });
+    db.prepare('INSERT INTO gen_metadata VALUES (?,?)').run(0, gen(100));
+    const [initial, concurrent] = await Promise.all([collector.readStats({ nowMs }), collector.readStats({ nowMs })]);
+    assert.equal(initial, concurrent);
+    assert.equal(initial.days[initial.todayYmd].total, 101);
+
+    db.prepare('UPDATE gen_metadata SET data=? WHERE idx=0').run(gen(250));
+    const updated = await collector.readStats({ nowMs: nowMs + 15000 });
+    assert.equal(updated.days[updated.todayYmd].total, 251);
+    assert.equal(updated.generatedAtMs, nowMs + 15000);
+    const same = await collector.readStats({ nowMs: nowMs + 30000 });
+    assert.equal(same.generatedAtMs, updated.generatedAtMs);
+  } finally {
+    await collector.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 test('createUsageStatsCollector splits days cleanly, avoids subagent double counting, computes cost/colors, and invalidates WAL cache', async () => {

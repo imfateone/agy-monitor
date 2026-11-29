@@ -7,7 +7,7 @@ import { parseDurationSec, parsePbMap, parseTimestampMs, readVarint } from './pb
 const ACTIVE_STATUSES = new Set([1, 2, 8, 9, 11]);
 const NON_TOOL_STEPS = new Set([14, 15, 17, 23, 101]);
 const SUBAGENT_TOOLS = new Set(['invoke_subagent', 'swarm', 'run_workflow']);
-const MAX_SUBAGENT_DEPTH = 4;
+const STEP_META_FIELDS = new Set([1, 4, 7, 8, 26]);
 const SAFE_ID_RE = /^[0-9a-zA-Z_-]+$/;
 const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
@@ -44,7 +44,15 @@ export function stampDb(path) {
 
 export function createSnapshotCache(reader) {
   const cache = new Map();
-  const stampDeps = (deps) => deps.map(d => stampDb(d) || 'missing').join('||');
+  const children = new Map();
+  function readChild(path, stamp) {
+    const hit = children.get(path);
+    const value = hit?.stamp === stamp ? hit.value : readDbSnapshot(path);
+    children.delete(path);
+    children.set(path, { stamp, value });
+    if (children.size > 32) children.delete(children.keys().next().value);
+    return value;
+  }
   return {
     read(path) {
       const primary = stampDb(path);
@@ -53,23 +61,19 @@ export function createSnapshotCache(reader) {
         return null;
       }
       const hit = cache.get(path);
-      if (hit && hit.primary === primary && (!hit.deps.length || stampDeps(hit.deps) === hit.depsKey)) {
+      if (hit?.primary === primary && hit.deps.every(([dep, stamp]) => stampDb(dep) === stamp)) {
         return hit.value;
       }
-      const depSet = new Set();
+      const deps = new Map();
       const trackDep = (depPath) => {
-        if (depPath && depPath !== path) depSet.add(depPath);
+        if (!depPath || depPath === path) return undefined;
+        if (!deps.has(depPath)) deps.set(depPath, stampDb(depPath));
+        return deps.get(depPath);
       };
       try {
-        const value = reader(path, trackDep);
-        const deps = [...depSet];
+        const value = reader(path, trackDep, readChild);
         cache.delete(path);
-        cache.set(path, {
-          primary,
-          deps,
-          depsKey: deps.length ? stampDeps(deps) : '',
-          value,
-        });
+        cache.set(path, { primary, deps: [...deps], value });
         if (cache.size > 12) cache.delete(cache.keys().next().value);
         return value;
       } catch {
@@ -91,8 +95,8 @@ function readUsageFields(fields, confirmedZero = false) {
   return { reported, uncached, cached, output, think, reply };
 }
 
-export function parseGenRow(idx, rawData) {
-  const data = Buffer.isBuffer(rawData) ? rawData : Buffer.from(rawData || []);
+export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
+  const data = rawData instanceof Uint8Array ? rawData : Buffer.from(rawData || []);
   const top = parsePbMap(data);
   if (!top.has(1)) return null;
 
@@ -122,11 +126,13 @@ export function parseGenRow(idx, rawData) {
   let sumCached = 0;
   let sumOutput = 0;
   let sumThink = 0;
+  let hasCompletedUsage = hasOutput && retries.length === 0;
   if (retries.length > 0) {
     for (let i = 0; i < retries.length; i++) {
       const info = parsePbMap(retries[i]);
       const counters = parsePbMap(info.get(2)?.[0] || Buffer.alloc(0));
       const finalSuccess = i === retries.length - 1 && !info.get(3)?.[0]?.length && hasOutput;
+      if (finalSuccess) hasCompletedUsage = true;
       const hasRetryCounters = [2, 3, 5, 9, 10].some(k => counters.has(k));
       const u = readUsageFields(finalSuccess && !hasRetryCounters ? usageMap : counters, finalSuccess);
       sumUncached += u.uncached;
@@ -143,7 +149,7 @@ export function parseGenRow(idx, rawData) {
 
   let maxContextTokens = 0;
   let breakdown = null;
-  if (m1.has(9)) {
+  if (includeContext && m1.has(9)) {
     const m9 = parsePbMap(m1.get(9)[0]);
     if (m9.has(10)) {
       const m10 = parsePbMap(m9.get(10)[0]);
@@ -193,6 +199,7 @@ export function parseGenRow(idx, rawData) {
     contextTokens: mainUsage.uncached + mainUsage.cached,
     latestUncached: mainUsage.uncached,
     latestCached: mainUsage.cached,
+    hasCompletedUsage,
     uncached: sumUncached,
     cached: sumCached,
     output: sumOutput,
@@ -224,6 +231,56 @@ function extractToolName(metaMap) {
   const f4 = metaMap.get(4)?.[0];
   if (!f4) return '';
   return parsePbMap(f4).get(2)?.[0]?.toString('utf8') || '';
+}
+
+function parseStep(row) {
+  const fields = parsePbMap(row.metadata, STEP_META_FIELDS);
+  const createdAtMs = parseTimestampMs(fields.get(1)?.[0]);
+  let endedAtMs = parseTimestampMs(fields.get(8)?.[0]) || parseTimestampMs(fields.get(7)?.[0]);
+  if (!endedAtMs) {
+    for (const transition of parsePbMap(fields.get(26)?.[0]).get(1) || []) {
+      const parsed = parsePbMap(transition);
+      if (![3, 6, 7, 12].includes(parsed.get(1)?.[0])) continue;
+      const time = parseTimestampMs(parsed.get(2)?.[0]);
+      if (time && (!endedAtMs || time > endedAtMs)) endedAtMs = time;
+    }
+  }
+  return {
+    idx: row.idx,
+    stepType: row.step_type,
+    status: row.status,
+    createdAtMs,
+    endedAtMs,
+    toolName: row.step_type === 132 ? extractToolName(fields) : '',
+  };
+}
+
+function generationStepTime(gen, stepTimes) {
+  let startedAtMs = null;
+  for (const idx of gen.stepIndices) {
+    const time = stepTimes.get(idx);
+    if (time && (!startedAtMs || time < startedAtMs)) startedAtMs = time;
+  }
+  return startedAtMs || stepTimes.get(gen.lastStepIndex) || null;
+}
+
+function addGenerationToTurn(turn, gen) {
+  turn.uncached += gen.uncached;
+  turn.cached += gen.cached;
+  turn.output += gen.output;
+  turn.reqCount++;
+  addGenToModelMap(turn._modelMap, gen);
+  if (gen.ttft !== null && gen.ttft >= 0) {
+    turn._ttftSum += gen.ttft;
+    turn._ttftCount++;
+  }
+  if (gen.ttft !== null && gen.streaming !== null && gen.ttft + gen.streaming >= 0) {
+    turn.modelSec += gen.ttft + gen.streaming;
+  }
+  if (gen.streaming > 0 && gen.latestOutput > 0) {
+    turn._timedOutput += gen.latestOutput;
+    turn._timedModelSec += gen.streaming;
+  }
 }
 
 function addGenToModelMap(map, g) {
@@ -292,14 +349,6 @@ function mergeModelMaps(targetMap, srcMap) {
   }
 }
 
-function cloneModelMap(srcMap) {
-  const copy = new Map();
-  for (const [k, v] of srcMap.entries()) {
-    copy.set(k, { ...v });
-  }
-  return copy;
-}
-
 function finalizeModelBreakdown(map) {
   return [...map.values()].map(item => {
     const total = item.uncached + item.cached + item.output;
@@ -322,42 +371,48 @@ function finalizeModelBreakdown(map) {
   });
 }
 
-function extractInvokeSubagentRefs(payloadBuf, selfIds, convDir, launchedAtStep) {
-  const top = parsePbMap(payloadBuf);
-  const f140Buf = top.get(140)?.[0];
-  if (!f140Buf) return [];
-  const f140 = parsePbMap(f140Buf);
-  const refs = [];
-  for (const v2 of f140.get(2) || []) {
-    for (const v3 of parsePbMap(v2).get(3) || []) {
-      for (const v9 of parsePbMap(v3).get(9) || []) {
-        for (const v5 of parsePbMap(v9).get(5) || []) {
-          const m5 = parsePbMap(v5);
-          const id = (m5.get(1)?.[0]?.toString('utf8') || '').trim();
-          if (!id || !SAFE_ID_RE.test(id) || selfIds.has(id)) continue;
-          const role = (m5.get(2)?.[0]?.toString('utf8') || '').trim();
-          const type = (m5.get(3)?.[0]?.toString('utf8') || '').trim();
-          refs.push({ id, role, type, launchedAtStep });
+function textField(fields, key) {
+  const value = fields?.get(key)?.[0];
+  return Buffer.isBuffer(value) ? value.toString('utf8').trim() : '';
+}
+
+function extractInvokeSubagentRefs(payloadBuf, selfIds, launchedAtStep, toolName) {
+  const blocks = parsePbMap(payloadBuf).get(140) || [];
+  const refs = new Map();
+  for (const block of blocks) {
+    if (!Buffer.isBuffer(block)) continue;
+    const fields = parsePbMap(block);
+    const responses = fields.get(2) || [];
+    for (const v2 of responses) {
+      for (const v3 of parsePbMap(v2).get(3) || []) {
+        for (const v9 of parsePbMap(v3).get(9) || []) {
+          for (const v5 of parsePbMap(v9).get(5) || []) {
+            const worker = parsePbMap(v5);
+            const id = textField(worker, 1);
+            if (!SAFE_ID_RE.test(id) || selfIds.has(id)) continue;
+            refs.set(id, { id, role: textField(worker, 2), type: textField(worker, 3), launchedAtStep, seenAtStep: launchedAtStep });
+          }
         }
       }
     }
-  }
-  if (refs.length === 0) {
-    const text = f140Buf.toString('utf8');
-    const seen = new Set();
-    for (const m of text.matchAll(UUID_GLOBAL_RE)) {
-      const uuid = m[0];
-      if (selfIds.has(uuid) || seen.has(uuid)) continue;
-      seen.add(uuid);
-      if (existsSync(join(convDir, `${uuid}.db`))) {
-        refs.push({ id: uuid, role: '', type: '', launchedAtStep });
+    if (refs.size && toolName === 'invoke_subagent') continue;
+    // Skip structured request arguments when a response is present. The old
+    // payload form stores the worker IDs directly in the tool result.
+    const resultFields = responses.length
+      ? [...fields].filter(([key]) => key !== 1).flatMap(([, values]) => values)
+      : [block];
+    for (const value of resultFields) {
+      if (!Buffer.isBuffer(value)) continue;
+      for (const [id] of value.toString('utf8').matchAll(UUID_GLOBAL_RE)) {
+        if (selfIds.has(id) || refs.has(id)) continue;
+        refs.set(id, { id, role: '', type: '', launchedAtStep, seenAtStep: launchedAtStep });
       }
     }
   }
-  return refs;
+  return refs.values();
 }
 
-function extractCompactionSubagentRefs(payloadBuf, selfIds) {
+function extractCompactionSubagentRefs(payloadBuf, selfIds, seenAtStep) {
   const top = parsePbMap(payloadBuf);
   const f30Buf = top.get(30)?.[0];
   if (!f30Buf) return [];
@@ -367,11 +422,11 @@ function extractCompactionSubagentRefs(payloadBuf, selfIds) {
     const entry = parsePbMap(entryBuf);
     const f4 = entry.get(4)?.[0] ? parsePbMap(entry.get(4)[0]) : null;
     const f5 = entry.get(5)?.[0] ? parsePbMap(entry.get(5)[0]) : null;
-    const id = (f5?.get(1)?.[0]?.toString('utf8') || '').trim();
+    const id = textField(f5, 1);
     if (!id || !SAFE_ID_RE.test(id) || selfIds.has(id)) continue;
-    const type = (f4?.get(1)?.[0]?.toString('utf8') || '').trim();
-    const role = (f4?.get(2)?.[0]?.toString('utf8') || '').trim();
-    refs.push({ id, role, type, launchedAtStep: -1 });
+    const type = textField(f4, 1);
+    const role = textField(f4, 2);
+    refs.push({ id, role, type, launchedAtStep: -1, seenAtStep });
   }
   return refs;
 }
@@ -392,13 +447,14 @@ function findLastIndexLE(arr, keyFn, target) {
   return ans;
 }
 
-function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {}) {
+function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   let genRows = [];
-  let stepRows = [];
+  let parsedSteps = [];
   let execRows = [];
   let trajRows = [];
   let payloadRows = [];
+  const subagentToolsByStep = new Map();
   const selfIds = new Set([basename(dbPath, '.db')]);
   try {
     let inTx = false;
@@ -406,32 +462,30 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
       db.exec('BEGIN DEFERRED');
       inTx = true;
       genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
-      stepRows = db.prepare('SELECT idx, step_type, status, metadata FROM steps ORDER BY idx ASC').all();
-      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executor_metadata'").get()) {
+      parsedSteps = db.prepare('SELECT idx, step_type, status, metadata FROM steps ORDER BY idx ASC').all().map(parseStep);
+      const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('executor_metadata','trajectory_meta')").all().map(r => r.name));
+      if (includeTurns && tables.has('executor_metadata')) {
         execRows = db.prepare('SELECT idx, data FROM executor_metadata ORDER BY idx ASC').all();
       }
-      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trajectory_meta'").get()) {
+      if (tables.has('trajectory_meta')) {
         trajRows = db.prepare('SELECT trajectory_id, cascade_id FROM trajectory_meta').all();
       }
-      const hasStepPayload = db.prepare('PRAGMA table_info(steps)').all().some(c => c.name === 'step_payload');
-      if (hasStepPayload) {
-        const subagentStepIdxs = [];
-        let latestCompactionIdx = -1;
-        for (const s of stepRows) {
-          if (s.step_type === 132) {
-            const toolName = extractToolName(parsePbMap(Buffer.from(s.metadata || [])));
-            if (SUBAGENT_TOOLS.has(toolName)) subagentStepIdxs.push(s.idx);
-          } else if (s.step_type === 23 && (s.status === 3 || s.status === 5)) {
-            latestCompactionIdx = s.idx;
-          }
+      const targetIdxs = [];
+      for (const step of parsedSteps) {
+        if (SUBAGENT_TOOLS.has(step.toolName)) {
+          targetIdxs.push(step.idx);
+          subagentToolsByStep.set(step.idx, step.toolName);
+        } else if (step.stepType === 23 && (step.status === 3 || step.status === 5)) {
+          targetIdxs.push(step.idx);
         }
-        const targetIdxs = [...subagentStepIdxs];
-        if (latestCompactionIdx >= 0) targetIdxs.push(latestCompactionIdx);
-        if (targetIdxs.length > 0) {
-          const placeholders = targetIdxs.map(() => '?').join(',');
-          payloadRows = db
-            .prepare(`SELECT idx, step_type, step_payload FROM steps WHERE idx IN (${placeholders})`)
-            .all(...targetIdxs);
+      }
+      if (targetIdxs.length && db.prepare('PRAGMA table_info(steps)').all().some(c => c.name === 'step_payload')) {
+        for (let i = 0; i < targetIdxs.length; i += 500) {
+          const batch = targetIdxs.slice(i, i + 500);
+          const placeholders = batch.map(() => '?').join(',');
+          payloadRows.push(...db
+            .prepare(`SELECT idx, step_type, step_payload FROM steps WHERE idx IN (${placeholders}) ORDER BY idx`)
+            .all(...batch));
         }
       }
       db.exec('COMMIT');
@@ -450,37 +504,12 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
     if (tm.trajectory_id) selfIds.add(String(tm.trajectory_id));
     if (tm.cascade_id) selfIds.add(String(tm.cascade_id));
   }
-  for (const id of selfIds) visited?.add(id);
-
-  const hasPayloadSubMap = payloadRows;
-  const parsedSteps = stepRows.map(s => {
-    const f = parsePbMap(Buffer.from(s.metadata || []));
-    const createdAtMs = parseTimestampMs(f.get(1)?.[0]);
-    const completedAtMs = parseTimestampMs(f.get(8)?.[0]) || parseTimestampMs(f.get(7)?.[0]);
-    const transitions = (parsePbMap(f.get(26)?.[0] || Buffer.alloc(0)).get(1) || []).map(parsePbMap);
-    const terminalMs = transitions
-      .filter(t => [3, 6, 7, 12].includes(t.get(1)?.[0]))
-      .map(t => parseTimestampMs(t.get(2)?.[0]))
-      .filter(Boolean);
-    const endedAtMs = completedAtMs || (terminalMs.length ? Math.max(...terminalMs) : null);
-    const toolName = s.step_type === 132 ? extractToolName(f) : '';
-    return {
-      idx: s.idx,
-      stepType: s.step_type,
-      status: s.status,
-      createdAtMs,
-      endedAtMs,
-      toolName,
-    };
-  });
-
   const refMap = new Map();
-  for (const r of hasPayloadSubMap) {
+  for (const r of payloadRows) {
     if (!r.step_payload) continue;
-    const buf = Buffer.from(r.step_payload);
     const refs = r.step_type === 23
-      ? extractCompactionSubagentRefs(buf, selfIds)
-      : extractInvokeSubagentRefs(buf, selfIds, convDir, r.idx);
+      ? extractCompactionSubagentRefs(r.step_payload, selfIds, r.idx)
+      : extractInvokeSubagentRefs(r.step_payload, selfIds, r.idx, subagentToolsByStep.get(r.idx));
     for (const ref of refs) {
       const prev = refMap.get(ref.id);
       if (!prev) {
@@ -494,14 +523,16 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
   }
 
   const executors = execRows.map(r => {
-    const f = parsePbMap(Buffer.from(r.data || []));
+    const f = parsePbMap(r.data);
     return {
       reason: f.get(1)?.[0] || 0,
       lastStepIndex: f.size ? (f.get(3)?.[0] ?? 0) : -1,
     };
   });
 
-  const parsedGens = genRows.map(r => parseGenRow(r.idx, r.data)).filter(Boolean);
+  const genOptions = { includeContext: includeTurns };
+  const parsedGens = genRows.map(r => parseGenRow(r.idx, r.data, genOptions)).filter(Boolean);
+  const stepTimes = new Map(parsedSteps.map(step => [step.idx, step.createdAtMs]));
   const userSteps = parsedSteps.filter(s => s.stepType === 14 && s.status !== 11);
   const checkpointIdxs = parsedSteps.filter(s => s.stepType === 23).map(s => s.idx);
   const compactionsCount = parsedSteps.filter(s => s.stepType === 23 && (s.status === 3 || s.status === 5)).length;
@@ -521,11 +552,13 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
   let latestBreakdown = null;
   let latestModel = '';
   let latestModelId = '';
+  let latestCacheActivity = null;
   let prevContextTokens = 0;
   let lastCheckpointIdx = -1;
   const modelMap = new Map();
 
   for (const g of parsedGens) {
+    g.startedAtMs = generationStepTime(g, stepTimes);
     uncached += g.uncached;
     cached += g.cached;
     output += g.output;
@@ -560,8 +593,13 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
       prevContextTokens = g.contextTokens;
     }
     if (g.breakdown) latestBreakdown = g.breakdown;
-    if (g.model) latestModel = g.model;
-    if (g.modelId) latestModelId = g.modelId;
+    if (g.model || g.modelId) {
+      latestModel = g.model || g.modelId;
+      latestModelId = g.modelId;
+    }
+    if (includeTurns && g.startedAtMs && g.contextTokens > 0 && (g.hasCompletedUsage || g.latestCached > 0)) {
+      latestCacheActivity = { atMs: g.startedAtMs, model: g.model, modelId: g.modelId, promptTokens: g.contextTokens, cachedTokens: g.latestCached };
+    }
   }
 
   const toolIntervals = [];
@@ -616,6 +654,7 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
       return {
         turnIndex: i,
         userStepIndex: startIdx,
+        _startedAtMs: u.createdAtMs,
         endStepIndex: endIdx,
         completed,
         hasReply: hasPlannerDone,
@@ -654,23 +693,7 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
       const tIdx = findLastIndexLE(turns, t => t.userStepIndex, refIdx);
       const turn = tIdx >= 0 ? turns[tIdx] : turns[turns.length - 1];
       if (!turn) continue;
-      turn.uncached += g.uncached;
-      turn.cached += g.cached;
-      turn.output += g.output;
-      turn.reqCount++;
-      addGenToModelMap(turn._modelMap, g);
-      if (g.ttft !== null && g.ttft >= 0) {
-        turn._ttftSum += g.ttft;
-        turn._ttftCount++;
-      }
-      if (g.ttft !== null && g.streaming !== null) {
-        const dur = g.ttft + g.streaming;
-        if (dur >= 0) turn.modelSec += dur;
-      }
-      if (g.streaming !== null && g.streaming > 0 && g.latestOutput > 0) {
-        turn._timedOutput += g.latestOutput;
-        turn._timedModelSec += g.streaming;
-      }
+      addGenerationToTurn(turn, g);
       if (g.model) turn.model = g.model;
       if (g.modelId) turn.modelId = g.modelId;
     }
@@ -679,7 +702,6 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
   return {
     turnsCount: userSteps.length,
     stepsCount: parsedSteps.length,
-    reqCount: parsedGens.length,
     compactionsCount,
     isStreaming,
     uncached,
@@ -697,8 +719,13 @@ function readDbSnapshot(dbPath, { convDir, visited, includeTurns = false } = {})
     latestBreakdown,
     latestModel,
     latestModelId,
+    latestCacheActivity,
     modelMap,
     turns,
+    selfIds,
+    stepTimes,
+    parsedSteps,
+    parsedGens,
     subagentRefs: [...refMap.values()],
   };
 }
@@ -713,103 +740,67 @@ export function isTransientSqliteLockError(err) {
     || hay.includes('database is busy');
 }
 
-function readSubagentTree(ref, { convDir, trackDep, visited, depth = 1, turnIndex = -1 }) {
-  if (!ref?.id || !SAFE_ID_RE.test(ref.id) || visited.has(ref.id) || depth > MAX_SUBAGENT_DEPTH) {
-    return null;
+function getActivityTurn(timeline, atMs, launchTurn, fallbackTurn) {
+  if (atMs) {
+    const turn = timeline[findLastIndexLE(timeline, t => t._startedAtMs, atMs)];
+    if (turn && (!launchTurn || turn.turnIndex >= launchTurn.turnIndex)) return turn;
   }
-  const subDbPath = join(convDir, `${ref.id}.db`);
-  trackDep?.(subDbPath);
-  if (!existsSync(subDbPath)) return null;
-  visited.add(ref.id);
-
-  let snap;
-  try {
-    snap = readDbSnapshot(subDbPath, { convDir, visited, includeTurns: false });
-  } catch (err) {
-    if (isTransientSqliteLockError(err)) throw err;
-    return null;
-  }
-
-  const selfTotal = snap.uncached + snap.cached + snap.output;
-  const selfBreakdown = finalizeModelBreakdown(snap.modelMap);
-  const selfEntry = {
-    id: ref.id,
-    role: ref.role || ref.type || 'subagent',
-    type: ref.type || 'subagent',
-    depth,
-    turnIndex,
-    model: snap.latestModel || snap.latestModelId,
-    modelId: snap.latestModelId,
-    models: selfBreakdown.map(m => m.model),
-    modelBreakdown: selfBreakdown,
-    stepsCount: snap.stepsCount,
-    totalTokens: selfTotal,
-    uncached: snap.uncached,
-    cached: snap.cached,
-    output: snap.output,
-    modelSec: snap.modelSec,
-    toolSec: mergeIntervalsSec(snap.toolIntervals),
-    avgTtftSec: snap.ttftCount > 0 ? snap.ttftSum / snap.ttftCount : null,
-    tps: snap.timedModelSec > 0 ? snap.timedOutput / snap.timedModelSec : null,
-    isStreaming: snap.isStreaming,
-  };
-
-  const aggModelMap = cloneModelMap(snap.modelMap);
-  const agg = {
-    stepsCount: snap.stepsCount,
-    reqCount: snap.reqCount,
-    uncached: snap.uncached,
-    cached: snap.cached,
-    output: snap.output,
-    thinking: snap.thinking,
-    modelSec: snap.modelSec,
-    timedOutput: snap.timedOutput,
-    timedModelSec: snap.timedModelSec,
-    ttftSum: snap.ttftSum,
-    ttftCount: snap.ttftCount,
-    toolIntervals: [...snap.toolIntervals],
-    isStreaming: snap.isStreaming,
-    modelMap: aggModelMap,
-  };
-  const entries = [selfEntry];
-
-  for (const childRef of snap.subagentRefs) {
-    const childTree = readSubagentTree(childRef, {
-      convDir,
-      trackDep,
-      visited,
-      depth: depth + 1,
-      turnIndex,
-    });
-    if (!childTree) continue;
-    agg.stepsCount += childTree.agg.stepsCount;
-    agg.reqCount += childTree.agg.reqCount;
-    agg.uncached += childTree.agg.uncached;
-    agg.cached += childTree.agg.cached;
-    agg.output += childTree.agg.output;
-    agg.thinking += childTree.agg.thinking;
-    agg.modelSec += childTree.agg.modelSec;
-    agg.timedOutput += childTree.agg.timedOutput;
-    agg.timedModelSec += childTree.agg.timedModelSec;
-    agg.ttftSum += childTree.agg.ttftSum;
-    agg.ttftCount += childTree.agg.ttftCount;
-    agg.toolIntervals.push(...childTree.agg.toolIntervals);
-    if (childTree.agg.isStreaming) agg.isStreaming = true;
-    mergeModelMaps(aggModelMap, childTree.agg.modelMap);
-    entries.push(...childTree.entries);
-  }
-  return { agg, entries };
+  return launchTurn || fallbackTurn;
 }
 
-export function buildConversationTelemetry(dbPath, trackDep) {
+function addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, latestTurn) {
+  const detailsByTurn = new Map();
+  const detailFor = (turn) => {
+    let detail = detailsByTurn.get(turn);
+    if (!detail) {
+      detail = {
+        id: entry.id, role: entry.role, type: entry.type, model: entry.model,
+        totalTokens: 0, stepsCount: 0, isStreaming: false,
+      };
+      detailsByTurn.set(turn, detail);
+    }
+    return detail;
+  };
+
+  for (const step of snap.parsedSteps) {
+    const turn = getActivityTurn(timeline, step.createdAtMs, launchTurn, fallbackTurn);
+    if (!turn) continue;
+    const detail = detailFor(turn);
+    detail.stepsCount++;
+    if (step.stepType !== 14 && ACTIVE_STATUSES.has(step.status)) detail.isStreaming = true;
+    if (!NON_TOOL_STEPS.has(step.stepType) && step.createdAtMs && step.endedAtMs >= step.createdAtMs) {
+      turn._toolIntervals.push([step.createdAtMs, step.endedAtMs]);
+    }
+  }
+  for (const gen of snap.parsedGens) {
+    const turn = getActivityTurn(timeline, gen.startedAtMs, launchTurn, fallbackTurn);
+    if (!turn) continue;
+    addGenerationToTurn(turn, gen);
+    detailFor(turn).totalTokens += gen.uncached + gen.cached + gen.output;
+  }
+  for (const [turn, detail] of detailsByTurn) {
+    turn.subagents.push(detail);
+    turn.subagentCount++;
+    turn.subagentTokens += detail.totalTokens;
+    turn.subagentSteps += detail.stepsCount;
+    turn.stepsCount += detail.stepsCount;
+    if (detail.isStreaming && turn === latestTurn) turn.completed = false;
+  }
+}
+
+export function buildConversationTelemetry(dbPath, trackDep, readChild) {
   const convDir = dirname(dbPath);
-  const visited = new Set();
-  const main = readDbSnapshot(dbPath, { convDir, visited, includeTurns: true });
+  const main = readDbSnapshot(dbPath, { includeTurns: true });
+  const visited = new Set(main.selfIds);
+  const attempted = new Set();
 
   const turns = main.turns;
-  const sessionModelMap = cloneModelMap(main.modelMap);
-  const allToolIntervals = [...main.toolIntervals];
-  let mainStepsCount = main.stepsCount;
+  const timeline = turns.filter(t => t._startedAtMs).sort((a, b) => a._startedAtMs - b._startedAtMs);
+  const latestTurn = turns.at(-1);
+  const findTurnByStep = idx => turns[findLastIndexLE(turns, t => t.userStepIndex, idx)];
+  const sessionModelMap = main.modelMap;
+  const allToolIntervals = main.toolIntervals;
+  const mainStepsCount = main.stepsCount;
   let subagentStepsCount = 0;
   let totalUncached = main.uncached;
   let totalCached = main.cached;
@@ -823,68 +814,78 @@ export function buildConversationTelemetry(dbPath, trackDep) {
   let anySubagentStreaming = false;
   const allSubagents = [];
 
-  for (const ref of main.subagentRefs) {
-    let launchTurn = null;
-    if (ref.launchedAtStep >= 0) {
-      const ltIdx = findLastIndexLE(turns, t => t.userStepIndex, ref.launchedAtStep);
-      launchTurn = ltIdx >= 0 ? turns[ltIdx] : null;
+  const pending = main.subagentRefs.map(ref => ({
+    ref,
+    depth: 1,
+    launchTurn: findTurnByStep(ref.launchedAtStep),
+    fallbackTurn: findTurnByStep(ref.seenAtStep),
+  }));
+  for (let i = 0; i < pending.length; i++) {
+    const { ref, depth, launchTurn, fallbackTurn } = pending[i];
+    if (visited.has(ref.id) || attempted.has(ref.id)) continue;
+    attempted.add(ref.id);
+    const path = join(convDir, `${ref.id}.db`);
+    const stamp = trackDep?.(path);
+    if (stamp === null || (stamp === undefined && !existsSync(path))) continue;
+
+    let snap;
+    try {
+      snap = readChild && stamp ? readChild(path, stamp) : readDbSnapshot(path);
+    } catch (err) {
+      if (isTransientSqliteLockError(err)) throw err;
+      continue;
     }
-    const tree = readSubagentTree(ref, {
-      convDir,
-      trackDep,
-      visited,
-      depth: 1,
-      turnIndex: launchTurn ? launchTurn.turnIndex : -1,
-    });
-    if (!tree) continue;
+    if (!snap.selfIds.isDisjointFrom(visited)) continue;
+    for (const id of snap.selfIds) visited.add(id);
 
-    const { agg, entries } = tree;
-    const treeTokens = agg.uncached + agg.cached + agg.output;
-    subagentStepsCount += agg.stepsCount;
-    totalUncached += agg.uncached;
-    totalCached += agg.cached;
-    totalOutput += agg.output;
-    totalThinking += agg.thinking;
-    modelSec += agg.modelSec;
-    timedOutput += agg.timedOutput;
-    timedModelSec += agg.timedModelSec;
-    ttftSum += agg.ttftSum;
-    ttftCount += agg.ttftCount;
-    allToolIntervals.push(...agg.toolIntervals);
-    if (agg.isStreaming) anySubagentStreaming = true;
-    mergeModelMaps(sessionModelMap, agg.modelMap);
-    allSubagents.push(...entries);
+    subagentStepsCount += snap.stepsCount;
+    totalUncached += snap.uncached;
+    totalCached += snap.cached;
+    totalOutput += snap.output;
+    totalThinking += snap.thinking;
+    modelSec += snap.modelSec;
+    timedOutput += snap.timedOutput;
+    timedModelSec += snap.timedModelSec;
+    ttftSum += snap.ttftSum;
+    ttftCount += snap.ttftCount;
+    for (const interval of snap.toolIntervals) allToolIntervals.push(interval);
+    if (snap.isStreaming) anySubagentStreaming = true;
+    mergeModelMaps(sessionModelMap, snap.modelMap);
 
-    if (launchTurn) {
-      launchTurn.uncached += agg.uncached;
-      launchTurn.cached += agg.cached;
-      launchTurn.output += agg.output;
-      launchTurn.reqCount += agg.reqCount;
-      launchTurn.stepsCount += agg.stepsCount;
-      launchTurn.modelSec += agg.modelSec;
-      launchTurn._ttftSum += agg.ttftSum;
-      launchTurn._ttftCount += agg.ttftCount;
-      launchTurn._timedOutput += agg.timedOutput;
-      launchTurn._timedModelSec += agg.timedModelSec;
-      launchTurn._toolIntervals.push(...agg.toolIntervals);
-      mergeModelMaps(launchTurn._modelMap, agg.modelMap);
-      launchTurn.subagentCount += entries.length;
-      launchTurn.subagentTokens += treeTokens;
-      launchTurn.subagentSteps += agg.stepsCount;
-      for (const ent of entries) {
-        launchTurn.subagents.push({
-          id: ent.id,
-          role: ent.role,
-          type: ent.type,
-          model: ent.model,
-          totalTokens: ent.totalTokens,
-          stepsCount: ent.stepsCount,
-          isStreaming: ent.isStreaming,
-        });
-      }
-      if (agg.isStreaming && launchTurn.turnIndex === turns.length - 1) {
-        launchTurn.completed = false;
-      }
+    const modelBreakdown = finalizeModelBreakdown(snap.modelMap);
+    const entry = {
+      id: ref.id,
+      role: ref.role || ref.type || 'subagent',
+      type: ref.type || 'subagent',
+      depth,
+      turnIndex: launchTurn?.turnIndex ?? fallbackTurn?.turnIndex ?? -1,
+      model: snap.latestModel || snap.latestModelId,
+      modelId: snap.latestModelId,
+      models: modelBreakdown.map(m => m.model),
+      modelBreakdown,
+      stepsCount: snap.stepsCount,
+      totalTokens: snap.uncached + snap.cached + snap.output,
+      uncached: snap.uncached,
+      cached: snap.cached,
+      output: snap.output,
+      modelSec: snap.modelSec,
+      toolSec: mergeIntervalsSec(snap.toolIntervals),
+      avgTtftSec: snap.ttftCount > 0 ? snap.ttftSum / snap.ttftCount : null,
+      tps: snap.timedModelSec > 0 ? snap.timedOutput / snap.timedModelSec : null,
+      isStreaming: snap.isStreaming,
+    };
+    allSubagents.push(entry);
+    addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, latestTurn);
+
+    for (const childRef of snap.subagentRefs) {
+      const childLaunch = snap.stepTimes.get(childRef.launchedAtStep);
+      const firstSeen = snap.stepTimes.get(childRef.seenAtStep);
+      pending.push({
+        ref: childRef,
+        depth: depth + 1,
+        launchTurn: childLaunch ? getActivityTurn(timeline, childLaunch, launchTurn, fallbackTurn) : launchTurn,
+        fallbackTurn: getActivityTurn(timeline, firstSeen, launchTurn, fallbackTurn),
+      });
     }
   }
 
@@ -963,8 +964,9 @@ export function buildConversationTelemetry(dbPath, trackDep) {
       categories: contextCategories,
       breakdownTotal: main.latestBreakdown?.total || usedTokens,
     },
+    cacheActivity: main.latestCacheActivity,
     subagents: allSubagents,
-    turns: turns.map(({ endStepIndex, _toolIntervals, _ttftSum, _ttftCount, _timedOutput, _timedModelSec, _modelMap, ...rest }) => rest),
+    turns: turns.map(({ endStepIndex, _startedAtMs, _toolIntervals, _ttftSum, _ttftCount, _timedOutput, _timedModelSec, _modelMap, ...rest }) => rest),
   };
 }
 

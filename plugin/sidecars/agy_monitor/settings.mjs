@@ -6,7 +6,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   language: 'zh-CN',
   enableFooterBar: true,
   enableTurnPills: true,
+  showQuotaInFooter: true,
   showQuotaInSidebar: true,
+  cacheExpiryMode: 'remaining',
+  cacheTtlPreset: 'auto',
   showCostEstimate: true,
 });
 
@@ -14,7 +17,10 @@ const CHOICES = {
   language: ['zh-CN', 'en'],
   enableFooterBar: [true, false],
   enableTurnPills: [true, false],
+  showQuotaInFooter: [true, false],
   showQuotaInSidebar: [true, false],
+  cacheExpiryMode: ['remaining', 'elapsed', 'off'],
+  cacheTtlPreset: ['auto', '5m', '10m', '30m', '1h'],
   showCostEstimate: [true, false],
 };
 

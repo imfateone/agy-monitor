@@ -3,15 +3,25 @@
  */
 
 export function readVarint(buf, offset) {
-  let val = 0n;
-  let shift = 0n;
   let i = offset;
+  let small = 0;
+  let shift = 0;
+  while (shift < 28 && i < buf.length) {
+    const b = buf[i++];
+    small |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [small, i];
+    shift += 7;
+  }
+  if (i === buf.length) return [small, i];
+
+  let val = BigInt(small);
+  let bigShift = BigInt(shift);
   while (i < buf.length) {
     const b = buf[i++];
-    val |= BigInt(b & 0x7f) << shift;
+    val |= BigInt(b & 0x7f) << bigShift;
     if ((b & 0x80) === 0) return [Number(val), i];
-    shift += 7n;
-    if (shift > 63n) break;
+    bigShift += 7n;
+    if (bigShift > 63n) break;
   }
   return [Number(val), i];
 }
@@ -19,6 +29,9 @@ export function readVarint(buf, offset) {
 export function parsePbMap(buf, allowedFields = null) {
   const fields = new Map();
   if (!buf || !buf.length) return fields;
+  if (buf instanceof Uint8Array && !Buffer.isBuffer(buf)) {
+    buf = Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   let i = 0;
   while (i < buf.length) {
     try {

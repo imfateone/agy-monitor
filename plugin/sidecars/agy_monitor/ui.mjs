@@ -1,4 +1,5 @@
 import { getClientFormattersScript } from './pb.mjs';
+import { getMonitorDisplayScript } from './monitor_display.mjs';
 import { getClientUsageHelpersScript } from './usage_stats.mjs';
 
 export function renderSidebarHtml() {
@@ -87,13 +88,21 @@ export function renderSidebarHtml() {
     }
     .badge-ok { color: #16a34a; font-weight: 600; }
     .badge-warn { color: #d97706; font-weight: 600; }
-    .q-pills { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-    .q-pill { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
+    .quota-group { display: grid; gap: 6px; padding: 6px 0; }
+    .quota-group + .quota-group { border-top: 1px solid var(--border); }
+    .quota-group[data-active="true"] .quota-name { color: light-dark(#1d4ed8, #93c5fd); }
+    .quota-name { font-weight: 600; }
+    .quota-meter { height: 4px; border-radius: 4px; overflow: hidden; background: var(--border); }
+    .quota-meter > span { display: block; height: 100%; background: #3b82f6; }
+    .quota-meter > .warn { background: #d97706; }
+    .quota-meter > .danger { background: #dc2626; }
+    .cache-clock { align-self: flex-start; border: 0; padding: 2px 0; background: transparent; color: var(--muted-foreground); font: inherit; cursor: pointer; }
+    .cache-clock:hover { text-decoration: underline; }
+    .cache-clock[data-expired="true"] { color: light-dark(#92400e, #fbbf24); }
     .q-lbl { font-size: 11px; color: var(--muted-foreground, light-dark(#71717a, #a1a1aa)); font-weight: 500; }
     .q-pct { font-weight: 600; font-variant-numeric: tabular-nums; }
     .q-pct.warn { color: #d97706; }
     .q-pct.danger { color: #ef4444; }
-    .q-sep { color: var(--muted-foreground, light-dark(#a1a1aa, #52525b)); font-size: 11px; }
     .setting-row {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       padding: 9px 0; border-bottom: 1px solid var(--border, light-dark(rgba(0,0,0,0.06), rgba(255,255,255,0.07)));
@@ -216,6 +225,7 @@ export function renderSidebarHtml() {
   <div id="u-tip" class="u-tip" hidden></div>
   <script>
     ${getClientFormattersScript()}
+    ${getMonitorDisplayScript()}
     ${getClientUsageHelpersScript()}
 
     const I18N = {
@@ -237,9 +247,12 @@ export function renderSidebarHtml() {
         cdpHint: '如需底部监控栏和每轮用量胶囊，请在 Antigravity 的启动参数中加入 --remote-debugging-port=0，然后完全退出并重启。',
         matchedFooters: (n) => '本页已挂载回复条：' + n + ' 条',
         turnHeader: (i) => '第 ' + (i + 1) + ' 轮', turnSteps: '本轮步数', stepsUnit: (s) => s + ' 步', modelLabel: '提供方 / 模型', emptyTurns: '当前会话暂无已完成轮次',
-        optFooter: '底部监控栏三胶囊', optFooterDesc: '在聊天框下方单独一行显示 会话统计 / Token 用量 / 上下文圆环',
+        optFooter: '底部监控栏', optFooterDesc: '在聊天框下方显示会话、Token 与上下文用量',
         optTurn: '每轮结束底部用量胶囊', optTurnDesc: '在每条 AI 回复操作栏旁显示 用量 XXX tok',
         optQuota: '在侧栏显示模型配额', optCost: '在用量统计显示等效 API 费用估算', optCostDesc: '按公开参考单价折算花费及缓存节省金额（仅供参考）', optLang: '显示语言',
+        optFooterQuota: '在底部显示当前模型配额', quotaActive: '当前模型', quotaUnavailable: '宿主未上报当前模型的额度',
+        optCacheMode: '缓存过期显示', optCacheTtl: '缓存参考时长', cacheRemaining: '剩余时间', cacheElapsed: '已过时间', cacheOff: '关闭', cacheAuto: '按模型自动',
+        cacheToggle: '点击切换剩余时间与已过时间',
         uRangeToday: '本日', uRangeWeek: '本周', uRangeMonth: '本月', uRangeAll: '全部',
         uModeCal: '月历', uModeBar: '柱状图', uModeHeat: '热力图',
         uStackModel: '按模型', uStackType: '按构成',
@@ -272,9 +285,12 @@ export function renderSidebarHtml() {
         cdpHint: 'To enable the footer monitor and per-turn pills, add --remote-debugging-port=0 to your Antigravity launch arguments and restart the app completely.',
         matchedFooters: (n) => 'Matched turn footers: ' + n,
         turnHeader: (i) => 'Turn #' + (i + 1), turnSteps: 'Steps', stepsUnit: (s) => s + ' steps', modelLabel: 'Provider / Model', emptyTurns: 'No completed turns yet',
-        optFooter: 'Composer footer 3-pill strip', optFooterDesc: 'Show Session / Token Usage / Context ring below input box',
+        optFooter: 'Composer footer monitor', optFooterDesc: 'Show session, token and context usage below the composer',
         optTurn: 'Per-turn completion pill', optTurnDesc: 'Show token pill beside each assistant reply footer',
         optQuota: 'Show model quotas in sidebar', optCost: 'Show equivalent API cost in Usage', optCostDesc: 'Estimate reference USD cost and cache savings', optLang: 'Language',
+        optFooterQuota: 'Show current model quota in footer', quotaActive: 'Current model', quotaUnavailable: 'No quota was reported for the current model',
+        optCacheMode: 'Cache expiry display', optCacheTtl: 'Reference cache lifetime', cacheRemaining: 'Time left', cacheElapsed: 'Elapsed', cacheOff: 'Off', cacheAuto: 'Auto by model',
+        cacheToggle: 'Switch between time left and elapsed time',
         uRangeToday: 'Today', uRangeWeek: 'Week', uRangeMonth: 'Month', uRangeAll: 'All',
         uModeCal: 'Calendar', uModeBar: 'Bar', uModeHeat: 'Heatmap',
         uStackModel: 'By Model', uStackType: 'By Type',
@@ -313,6 +329,9 @@ export function renderSidebarHtml() {
     let usageTipH = 0;
     let lastUsageSig = '';
     let lastUsagePrefsKey = '';
+    let lastSettingsKey = '';
+    let lastTelemetryKey = '';
+    let lastLanguage = '';
     let telemetryInFlight = false;
     let usageInFlight = false;
 
@@ -336,8 +355,15 @@ export function renderSidebarHtml() {
     async function saveSetting(patch) {
       const { token } = apiParams();
       const headers = { 'Content-Type': 'application/json', ...(token ? { 'X-Sidecar-Token': token } : {}) };
-      await fetchWithTimeout('/api/settings', { method: 'POST', headers, body: JSON.stringify(patch) }, 5000);
-      await refresh(true);
+      try {
+        const res = await fetchWithTimeout('/api/settings', { method: 'POST', headers, body: JSON.stringify(patch) }, 5000);
+        if (res.ok && lastData) {
+          const prefs = await res.json();
+          if (prefs.language) render({ ...lastData, prefs }, true);
+        }
+      } catch {}
+      lastTelemetryKey = '';
+      void refresh(true);
     }
 
     function renderModelCardHtml(m, L, isEn) {
@@ -376,67 +402,55 @@ export function renderSidebarHtml() {
       }).join('') + '</div>';
     }
 
-    function fmtQuotaReset(iso, isEn) {
-      if (!iso) return '';
-      const ms = Date.parse(iso);
-      if (!Number.isFinite(ms)) return String(iso);
-      const dt = new Date(ms);
-      const pad = (n) => String(n).padStart(2, '0');
-      const clock = pad(dt.getHours()) + ':' + pad(dt.getMinutes());
-      const dateStr = pad(dt.getMonth() + 1) + '-' + pad(dt.getDate()) + ' ' + clock;
-      const diff = (ms - Date.now()) / 1000;
-      if (diff <= 0) return isEn ? 'Resetting (' + clock + ')' : '刚刚重置 (' + clock + ')';
-      const days = Math.floor(diff / 86400);
-      const hrs = Math.floor((diff % 86400) / 3600);
-      const mins = Math.floor((diff % 3600) / 60);
-      if (days > 0) return isEn ? days + 'd ' + hrs + 'h (' + dateStr + ')' : days + '天' + hrs + '小时后 (' + dateStr + ')';
-      if (hrs > 0) return isEn ? hrs + 'h ' + mins + 'm (' + clock + ')' : hrs + '小时' + mins + '分后 (' + clock + ')';
-      return isEn ? Math.max(1, mins) + 'm (' + clock + ')' : Math.max(1, mins) + '分钟后 (' + clock + ')';
+    function renderQuotaCard(d, L, isEn) {
+      if (d.prefs?.showQuotaInSidebar === false || d.cloudPaygo || !d.quotaGroups?.length) return '';
+      const current = matchQuotaGroup(d.quotaGroups, d.session);
+      const groups = d.quotaGroups.map(group => {
+        const windows = parseQuotaBuckets(group.buckets, isEn).map(bucket => {
+          const tone = bucket.pct <= 15 ? ' danger' : (bucket.pct <= 35 ? ' warn' : '');
+          const reset = Number.isFinite(bucket.resetAtMs)
+            ? '<span class="q-lbl" data-quota-reset="' + bucket.resetAtMs + '">' + esc(quotaResetDisplay(bucket.resetAtMs, isEn)) + '</span>'
+            : '';
+          return '<div class="row"><span class="row-k">' + esc(bucket.label) + ' ' + reset + '</span><span class="q-pct' + tone + '">' + bucket.pct + '%</span></div>'
+            + '<div class="quota-meter"><span class="' + tone.trim() + '" style="width:' + bucket.pct + '%"></span></div>';
+        }).join('');
+        const active = group === current;
+        return '<div class="quota-group" data-active="' + active + '" title="' + esc(group.description) + '">'
+          + '<div class="row"><span class="quota-name">' + esc(group.displayName || L.quotaTitle) + '</span>'
+          + (active ? '<span class="q-lbl">' + L.quotaActive + '</span>' : '') + '</div>' + (windows || '—') + '</div>';
+      }).join('');
+      const unavailable = !current && (d.session?.model || d.session?.modelId)
+        ? '<div class="q-lbl" data-quota-unavailable>' + L.quotaUnavailable + '</div>' : '';
+      return '<div class="card"><div class="card-head"><span class="card-title">' + SVG_CTX + '<span>' + L.quotaTitle + '</span></span></div><div class="rows">' + unavailable + groups + '</div></div>';
     }
 
-    function parseQuotaBuckets(rawBuckets, isEn) {
-      const list = [];
-      for (const b of (Array.isArray(rawBuckets) ? rawBuckets : [])) {
-        if (!b || typeof b !== 'object') continue;
-        const hasFrac = b.remainingFraction !== undefined && b.remainingFraction !== null;
-        if (!hasFrac && !b.resetTime) continue;
-        const frac = hasFrac ? Number(b.remainingFraction) : 0;
-        if (!Number.isFinite(frac)) continue;
-        const pct = Math.round(Math.max(0, Math.min(100, frac * 100)) * 10) / 10;
-        const pctStr = Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
-        const w = String(b.window || '').toLowerCase();
-        const bid = String(b.bucketId || '').toLowerCase();
-        const disp = String(b.displayName || '').toLowerCase();
-        let rank = 2;
-        let lbl = b.displayName || '';
-        if (w === '5h' || bid.includes('5h') || disp.includes('five hour') || disp.includes('5-hour')) {
-          rank = 0; lbl = '5h';
-        } else if (w === 'weekly' || bid.includes('week') || disp.includes('weekly')) {
-          rank = 1; lbl = isEn ? 'Wk' : '周';
-        } else if (w === 'daily' || bid.includes('daily') || disp.includes('daily')) {
-          rank = 1; lbl = isEn ? 'Day' : '日';
+    function refreshOverviewClocks() {
+      if (!lastData || currentTab !== 'overview' || overviewSubTab !== 'summary') return;
+      const overview = document.getElementById('view-overview');
+      const cacheButton = overview.querySelector('[data-cache-clock]');
+      if (cacheButton) {
+        const reading = cacheExpiryDisplay(lastData);
+        if (reading) {
+          if (cacheButton.textContent !== reading.text) cacheButton.textContent = reading.text;
+          const expired = String(reading.expired);
+          if (cacheButton.dataset.expired !== expired) cacheButton.dataset.expired = expired;
         }
-        list.push({
-          rank,
-          bid,
-          lbl,
-          pct,
-          pctStr,
-          reset: fmtQuotaReset(b.resetTime, isEn),
-        });
       }
-      list.sort((a, b) => a.rank - b.rank || a.bid.localeCompare(b.bid));
-      return list;
+      updateQuotaResetTimes(overview, lastData.prefs?.language === 'en');
     }
 
     function render(d, force = false) {
       lastData = d;
       const isEn = d.prefs?.language === 'en';
-      const L = I18N[isEn ? 'en' : 'zh-CN'];
-      document.querySelector('[data-tab="overview"]').textContent = L.tabOverview;
-      document.querySelector('[data-tab="turns"]').textContent = L.tabTurns;
-      document.querySelector('[data-tab="usage"]').textContent = L.tabUsage;
-      document.querySelector('[data-tab="settings"]').textContent = L.tabSettings;
+      const language = isEn ? 'en' : 'zh-CN';
+      const L = I18N[language];
+      if (language !== lastLanguage) {
+        lastLanguage = language;
+        document.querySelector('[data-tab="overview"]').textContent = L.tabOverview;
+        document.querySelector('[data-tab="turns"]').textContent = L.tabTurns;
+        document.querySelector('[data-tab="usage"]').textContent = L.tabUsage;
+        document.querySelector('[data-tab="settings"]').textContent = L.tabSettings;
+      }
 
       if (d.conversationId && d.conversationId !== lastConvId) {
         lastConvId = d.conversationId;
@@ -457,23 +471,7 @@ export function renderSidebarHtml() {
       const segs = cats.map(item => '<span class="bar-seg" style="width:' + Math.max(0.5, (item.tokens / barDenom) * 100).toFixed(2) + '%;background:' + esc(item.color) + '"></span>').join('');
       const catRows = cats.map(item => '<div class="row"><span class="row-k"><span class="dot" style="background:' + esc(item.color) + '"></span><span>' + esc(isEn ? item.en : item.zh) + '</span></span><span class="row-v">~' + fmtCompact(item.tokens) + '</span></div>').join('');
 
-      let quotaHtml = '';
-      if (d.prefs?.showQuotaInSidebar !== false && Array.isArray(d.quotaGroups) && d.quotaGroups.length > 0 && !d.cloudPaygo) {
-        const qRows = d.quotaGroups.map(g => {
-          const parsed = parseQuotaBuckets(g.buckets, isEn);
-          const pills = parsed.map((b, idx) => {
-            const tone = b.pct <= 15 ? ' danger' : (b.pct <= 35 ? ' warn' : '');
-            const bTip = (b.lbl ? b.lbl + ' ' : '') + b.pctStr + '%' + (b.reset ? ' · ' + b.reset : '');
-            const sep = idx > 0 ? '<span class="q-sep">·</span>' : '';
-            return sep + '<span class="q-pill" title="' + esc(bTip) + '">' + (b.lbl ? '<span class="q-lbl">' + esc(b.lbl) + '</span>' : '') + '<span class="q-pct' + tone + '">' + esc(b.pctStr) + '%</span></span>';
-          }).join('');
-          const rowTips = [];
-          if (g.description) rowTips.push(g.description);
-          parsed.forEach(b => rowTips.push((b.lbl ? b.lbl + ': ' : '') + b.pctStr + '%' + (b.reset ? ' (' + b.reset + ')' : '')));
-          return '<div class="row" title="' + esc(rowTips.join('\\n')) + '"><span class="row-k">' + esc(g.displayName || g.label || 'Pool') + '</span><span class="row-v" style="max-width:none"><span class="q-pills">' + (pills || '—') + '</span></span></div>';
-        }).join('');
-        quotaHtml = '<div class="card"><div class="card-head"><span class="card-title">' + SVG_CTX + '<span>' + L.quotaTitle + '</span></span></div><div class="rows">' + qRows + '</div></div>';
-      }
+      const quotaHtml = renderQuotaCard(d, L, isEn);
 
       const cdp = d.cdp || {};
       const cdpBadge = cdp.cdpState === 'ok'
@@ -492,6 +490,10 @@ export function renderSidebarHtml() {
         : L.subagentsNone;
       const tokSubRow = (t.subagentTotal || 0) > 0
         ? '<div class="divider"></div><div class="row"><span class="row-k">' + L.inclSubagents + '</span><span class="row-v">' + fmtExact(t.subagentTotal) + ' tok (' + esc(L.subagentCountUnit(s.subagentCount || 0)) + ')</span></div>'
+        : '';
+      const cacheReading = cacheExpiryDisplay(d);
+      const cacheRow = cacheReading
+        ? '<button type="button" class="cache-clock" data-cache-clock data-expired="' + cacheReading.expired + '" aria-label="' + esc(L.cacheToggle) + '" title="' + esc(cacheReading.title + ' ' + L.cacheToggle) + '">' + esc(cacheReading.text) + '</button>'
         : '';
 
       let subagentsHtml = '';
@@ -520,6 +522,7 @@ export function renderSidebarHtml() {
         + '<div class="row"><span class="row-k">' + L.uncachedIn + '</span><span class="row-v">' + fmtExact(t.uncached) + ' tok</span></div>'
         + '<div class="row"><span class="row-k">' + L.cachedRead + '</span><span class="row-v">' + fmtExact(t.cached) + ' tok</span></div>'
         + '<div class="row"><span class="row-k">' + L.output + '</span><span class="row-v">' + fmtExact(t.output) + ' tok</span></div>'
+        + cacheRow
         + tokSubRow
         + '</div></div>'
         + '<div class="card"><div class="card-head"><span class="card-title">' + L.ctxTitle + ' <b>' + (c.usedPct || 0) + '%</b></span><span class="card-val">~' + fmtCompact(c.usedTokens) + ' / ' + (c.maxTokens > 0 ? fmtCompact(c.maxTokens) : '--') + '</span></div>'
@@ -597,18 +600,30 @@ export function renderSidebarHtml() {
         }
       }
 
-      if (!settingsEl.innerHTML) {
+      const settingsKey = currentTab === 'settings' ? JSON.stringify(d.prefs) : '';
+      if (currentTab === 'settings' && (!settingsEl.innerHTML || settingsKey !== lastSettingsKey)) {
+        lastSettingsKey = settingsKey;
         const p = d.prefs || {};
+        const options = (values, selected) => values.map(([value, label]) =>
+          '<option value="' + value + '"' + (value === selected ? ' selected' : '') + '>' + esc(label) + '</option>').join('');
         settingsEl.innerHTML = '<div class="card">'
           + '<div class="setting-row"><label for="opt-footer"><div>' + L.optFooter + '</div><div class="setting-desc">' + L.optFooterDesc + '</div></label><input id="opt-footer" type="checkbox"' + (p.enableFooterBar !== false ? ' checked' : '') + ' /></div>'
+          + '<div class="setting-row"><label for="opt-footer-quota">' + L.optFooterQuota + '</label><input id="opt-footer-quota" type="checkbox"' + (p.showQuotaInFooter !== false ? ' checked' : '') + ' /></div>'
           + '<div class="setting-row"><label for="opt-turn"><div>' + L.optTurn + '</div><div class="setting-desc">' + L.optTurnDesc + '</div></label><input id="opt-turn" type="checkbox"' + (p.enableTurnPills !== false ? ' checked' : '') + ' /></div>'
           + '<div class="setting-row"><label for="opt-quota">' + L.optQuota + '</label><input id="opt-quota" type="checkbox"' + (p.showQuotaInSidebar !== false ? ' checked' : '') + ' /></div>'
+          + '<div class="setting-row"><label for="opt-cache-mode">' + L.optCacheMode + '</label><select id="opt-cache-mode">'
+          + options([['remaining', L.cacheRemaining], ['elapsed', L.cacheElapsed], ['off', L.cacheOff]], p.cacheExpiryMode || 'remaining') + '</select></div>'
+          + '<div class="setting-row"><label for="opt-cache-ttl">' + L.optCacheTtl + '</label><select id="opt-cache-ttl">'
+          + options([['auto', L.cacheAuto], ['5m', '5m'], ['10m', '10m'], ['30m', '30m'], ['1h', '1h']], p.cacheTtlPreset || 'auto') + '</select></div>'
           + '<div class="setting-row"><label for="opt-cost"><div>' + L.optCost + '</div><div class="setting-desc">' + L.optCostDesc + '</div></label><input id="opt-cost" type="checkbox"' + (p.showCostEstimate !== false ? ' checked' : '') + ' /></div>'
           + '<div class="setting-row"><label for="opt-lang">' + L.optLang + '</label><select id="opt-lang"><option value="zh-CN"' + (p.language !== 'en' ? ' selected' : '') + '>简体中文</option><option value="en"' + (p.language === 'en' ? ' selected' : '') + '>English</option></select></div>'
           + '</div>';
         document.getElementById('opt-footer').addEventListener('change', e => saveSetting({ enableFooterBar: e.target.checked }));
+        document.getElementById('opt-footer-quota').addEventListener('change', e => saveSetting({ showQuotaInFooter: e.target.checked }));
         document.getElementById('opt-turn').addEventListener('change', e => saveSetting({ enableTurnPills: e.target.checked }));
         document.getElementById('opt-quota').addEventListener('change', e => saveSetting({ showQuotaInSidebar: e.target.checked }));
+        document.getElementById('opt-cache-mode').addEventListener('change', e => saveSetting({ cacheExpiryMode: e.target.value }));
+        document.getElementById('opt-cache-ttl').addEventListener('change', e => saveSetting({ cacheTtlPreset: e.target.value }));
         document.getElementById('opt-cost').addEventListener('change', e => saveSetting({ showCostEstimate: e.target.checked }));
         document.getElementById('opt-lang').addEventListener('change', e => saveSetting({ language: e.target.value }));
       }
@@ -757,7 +772,7 @@ export function renderSidebarHtml() {
       if (!el || !b) return;
       if (tipKey !== activeUsageTipKey || el.hidden) {
         const d = lastUsageData;
-        const prefs = lastData?.prefs || d?.prefs || {};
+        const prefs = d?.prefs || lastData?.prefs || {};
         const isEn = prefs.language === 'en';
         const L = I18N[isEn ? 'en' : 'zh-CN'];
         const pin = (b.uncached || 0) + (b.cached || 0);
@@ -793,7 +808,7 @@ export function renderSidebarHtml() {
     function renderUsage(force = false) {
       const container = document.getElementById('view-usage');
       if (!container) return;
-      const prefs = lastData?.prefs || lastUsageData?.prefs || {};
+      const prefs = lastUsageData?.prefs || lastData?.prefs || {};
       const isEn = prefs.language === 'en';
       const L = I18N[isEn ? 'en' : 'zh-CN'];
       if (!lastUsageData) {
@@ -1082,6 +1097,11 @@ export function renderSidebarHtml() {
     document.getElementById('view-usage').addEventListener('mouseleave', hideUsageTip);
 
     document.getElementById('view-overview').addEventListener('click', (e) => {
+      if (e.target.closest('[data-cache-clock]') && lastData) {
+        const mode = lastData.prefs?.cacheExpiryMode === 'elapsed' ? 'remaining' : 'elapsed';
+        void saveSetting({ cacheExpiryMode: mode });
+        return;
+      }
       const btn = e.target.closest('.subtab-btn[data-overview-subtab]');
       if (!btn || !lastData) return;
       overviewSubTab = btn.dataset.overviewSubtab || 'summary';
@@ -1106,24 +1126,22 @@ export function renderSidebarHtml() {
         for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== 'view-' + currentTab;
         if (currentTab === 'usage') {
           if (lastUsageData) renderUsage(false);
-          refreshUsage(Boolean(lastUsageData?.todayYmd && lastUsageData.todayYmd !== uFmtYmd(new Date())));
-        }
-        if (lastData) {
-          if (currentTab === 'settings') document.getElementById('view-settings').innerHTML = '';
-          render(lastData, true);
+          void refreshUsage();
+        } else {
+          if (lastData) render(lastData, true);
+          void refresh(true);
         }
       });
     }
 
-    async function refreshUsage(forceReq = false) {
-      if (usageInFlight) return;
-      if (!forceReq && document.hidden) return;
+    async function refreshUsage() {
+      if (usageInFlight || document.hidden) return;
       usageInFlight = true;
       try {
         const { token } = apiParams();
-        const url = '/api/usage-stats' + (forceReq ? '?force=1' : '');
         const headers = token ? { 'X-Sidecar-Token': token } : {};
-        const res = await fetchWithTimeout(url, { headers }, 15000);
+        const res = await fetchWithTimeout('/api/usage-stats', { headers }, 15000);
+        if (!res.ok) return;
         const d = await res.json();
         if (!d.error) {
           lastUsageData = d;
@@ -1137,17 +1155,23 @@ export function renderSidebarHtml() {
 
     async function refresh(forceReq = false) {
       if (telemetryInFlight) return;
-      if (!forceReq && document.hidden) return;
+      if (!forceReq && (document.hidden || currentTab === 'usage' || currentTab === 'settings')) return;
       telemetryInFlight = true;
       try {
         const { token, convId } = apiParams();
         const qs = new URLSearchParams();
         if (convId) qs.set('conversationId', convId);
+        if (!forceReq && lastTelemetryKey) qs.set('since', lastTelemetryKey);
         const url = '/api/telemetry' + (qs.toString() ? '?' + qs.toString() : '');
         const headers = token ? { 'X-Sidecar-Token': token } : {};
         const res = await fetchWithTimeout(url, { headers }, 5000);
+        if (!res.ok) return;
         const d = await res.json();
-        if (!d.error) render(d);
+        if (!d.error && !d.unchanged) {
+          const key = d.revision || '';
+          if (forceReq || !key || key !== lastTelemetryKey) render(d);
+          lastTelemetryKey = key;
+        }
       } catch {}
       finally {
         telemetryInFlight = false;
@@ -1204,17 +1228,19 @@ export function renderSidebarHtml() {
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
-        refresh(true);
-        if (currentTab === 'usage') refreshUsage(true);
+        if (currentTab === 'usage') void refreshUsage();
+        else void refresh(true);
       }
     });
 
     refresh(true);
-    setInterval(() => refresh(false), 1000);
     setInterval(() => {
-      if (currentTab !== 'usage' || document.hidden) return;
-      const dayChanged = Boolean(lastUsageData?.todayYmd && lastUsageData.todayYmd !== uFmtYmd(new Date()));
-      refreshUsage(dayChanged);
+      if (document.hidden) return;
+      refreshOverviewClocks();
+      void refresh();
+    }, 1000);
+    setInterval(() => {
+      if (currentTab === 'usage') void refreshUsage();
     }, 15000);
   </script>
 </body>

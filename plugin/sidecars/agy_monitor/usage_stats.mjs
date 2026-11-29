@@ -8,6 +8,7 @@ import { isTransientSqliteLockError, parseGenRow, stampDb } from './telemetry.mj
 
 const CACHE_VERSION = 3;
 const STEP_TS_FIELDS = new Set([1, 7, 8]);
+const USAGE_GEN_OPTIONS = { includeContext: false };
 
 export const TOKEN_TYPE_COLORS = Object.freeze({
   cached: '#3b82f6',
@@ -205,7 +206,7 @@ function scanDbForUsage(dbPath) {
   const stepTs = new Map();
   for (const s of stepRows) {
     if (!s.metadata) continue;
-    const f = parsePbMap(Buffer.from(s.metadata), STEP_TS_FIELDS);
+    const f = parsePbMap(s.metadata, STEP_TS_FIELDS);
     const tsMs = parseTimestampMs(f.get(1)?.[0]) || parseTimestampMs(f.get(8)?.[0]) || parseTimestampMs(f.get(7)?.[0]);
     if (Number.isFinite(tsMs) && tsMs > 0) stepTs.set(s.idx, tsMs);
   }
@@ -213,7 +214,7 @@ function scanDbForUsage(dbPath) {
   const days = {};
   const hours = {};
   for (const r of genRows) {
-    const pg = parseGenRow(r.idx, r.data);
+    const pg = parseGenRow(r.idx, r.data, USAGE_GEN_OPTIONS);
     if (!pg) continue;
     const uncached = pg.uncached || 0;
     const cached = pg.cached || 0;
@@ -319,6 +320,7 @@ export function createUsageStatsCollector({
 } = {}) {
   let cache = { version: CACHE_VERSION, tz: '', files: {} };
   let loaded = false;
+  let lastResult = null;
 
   function ensureLoaded() {
     if (loaded) return;
@@ -405,6 +407,9 @@ export function createUsageStatsCollector({
     }
 
     if (dirty) persist();
+    if (!dirty && lastResult?.todayYmd === todayYmd && lastResult.dbCount === dbFiles.length) {
+      return lastResult;
+    }
 
     const days = {};
     const todayHours = Array.from({ length: 24 }, (_, hour) => ({ hour, ...makeEmptyBucket() }));
@@ -425,7 +430,7 @@ export function createUsageStatsCollector({
       }
     }
 
-    return {
+    lastResult = {
       version: CACHE_VERSION,
       generatedAtMs: nowMs,
       todayYmd,
@@ -433,6 +438,7 @@ export function createUsageStatsCollector({
       days,
       todayHours,
     };
+    return lastResult;
   }
 
   return { readStats };
@@ -481,9 +487,12 @@ export function createAsyncUsageStatsCollector({
     return w;
   }
 
-  function runWorkerScan({ nowMs, forceRefresh }) {
-    if (inFlight && !forceRefresh) return inFlight;
+  function runWorkerScan({ nowMs, forceRefresh, key }) {
+    if (inFlight?.key === key && (!forceRefresh || inFlight.forceRefresh)) return inFlight.promise;
+    const previous = inFlight?.promise;
     const job = (async () => {
+      if (previous) await previous.catch(() => {});
+      if (closed) throw new Error('collector closed');
       let data;
       try {
         const w = ensureWorker();
@@ -503,22 +512,20 @@ export function createAsyncUsageStatsCollector({
       lastTz = getLocalTzSignature(nowMs);
       return data;
     })();
-    inFlight = job.finally(() => {
-      if (inFlight === job) inFlight = null;
+    const promise = job.finally(() => {
+      if (inFlight?.promise === promise) inFlight = null;
     });
-    return job;
+    inFlight = { promise, forceRefresh, key };
+    return promise;
   }
 
   async function readStats({ nowMs = Date.now(), forceRefresh = false } = {}) {
     const todayYmd = formatLocalYmd(nowMs);
     const tzSig = getLocalTzSignature(nowMs);
-    if (!forceRefresh && lastSnapshot && lastSnapshot.todayYmd === todayYmd && lastTz === tzSig) {
-      if (Date.now() - lastFreshAt >= staleMs) {
-        void runWorkerScan({ nowMs, forceRefresh: false }).catch(() => {});
-      }
+    if (!forceRefresh && lastSnapshot?.todayYmd === todayYmd && lastTz === tzSig && Date.now() - lastFreshAt < staleMs) {
       return lastSnapshot;
     }
-    return runWorkerScan({ nowMs, forceRefresh });
+    return runWorkerScan({ nowMs, forceRefresh, key: todayYmd + '|' + tzSig });
   }
 
   async function close() {

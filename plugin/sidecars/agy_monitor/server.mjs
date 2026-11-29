@@ -17,22 +17,24 @@ const usageStatsCollector = createAsyncUsageStatsCollector({ convDir: CONV_DIR }
 
 export function createQuotaFetcher() {
   let cachedQuota = { quotaGroups: [], cloudPaygo: false };
-  let lastQuotaAt = 0;
+  let quotaKey = '';
+  let lastQuotaAt = -Infinity;
   let quotaInFlight = null;
 
   return async function fetchQuota() {
     if (Date.now() - lastQuotaAt < 10000) return cachedQuota;
-    if (quotaInFlight) return quotaInFlight;
+    if (quotaInFlight) return quotaKey ? cachedQuota : quotaInFlight;
+    const rawAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+    const lsUrl = rawAddr ? URL.parse(`http://${rawAddr}`) : null;
+    const lsPort = Number(lsUrl?.port);
+    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    if (
+      !csrf || !lsUrl || !['127.0.0.1', '[::1]', 'localhost'].includes(lsUrl.hostname)
+      || !lsUrl.port || !Number.isInteger(lsPort) || lsPort < 1 || lsPort > 65535
+      || lsUrl.username || lsUrl.password || lsUrl.pathname !== '/' || lsUrl.search || lsUrl.hash
+    ) return cachedQuota;
+    const hasPreviousQuota = Boolean(quotaKey);
     quotaInFlight = (async () => {
-      const rawAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
-      const lsUrl = rawAddr ? URL.parse(`http://${rawAddr}`) : null;
-      const lsPort = Number(lsUrl?.port);
-      const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-      if (
-        !csrf || !lsUrl || !['127.0.0.1', '[::1]', 'localhost'].includes(lsUrl.hostname)
-        || !lsUrl.port || !Number.isInteger(lsPort) || lsPort < 1 || lsPort > 65535
-        || lsUrl.username || lsUrl.password || lsUrl.pathname !== '/' || lsUrl.search || lsUrl.hash
-      ) return cachedQuota;
       const call = method => fetch(new URL(`/exa.language_server_pb.LanguageServerService/${method}`, lsUrl), {
         method: 'POST',
         redirect: 'error',
@@ -45,10 +47,13 @@ export function createQuotaFetcher() {
         if (res.ok) {
           const data = await res.json();
           const groups = data?.response?.groups ?? data?.groups;
-          const quotaGroups = Array.isArray(groups) ? groups.map(g => ({
+          const quotaGroups = Array.isArray(groups) ? groups.filter(g => g && typeof g === 'object').map(g => ({
             displayName: g.displayName || g.label || '',
             description: g.description || '',
             buckets: Array.isArray(g.buckets) ? g.buckets : [],
+            models: [...new Set([g.models, g.modelIds].filter(Array.isArray).flat()
+              .flatMap(model => typeof model === 'string' ? [model] : [model?.modelId, model?.id, model?.displayName, model?.label])
+              .filter(model => typeof model === 'string' && model.trim()))],
           })) : [];
           let cloudPaygo = false;
           if (quotaGroups.length === 0) {
@@ -57,14 +62,20 @@ export function createQuotaFetcher() {
               if (st.ok) cloudPaygo = (await st.json())?.userStatus?.userTier?.id === 'agy-business-paygo-tier';
             } catch {}
           }
-          cachedQuota = { quotaGroups, cloudPaygo };
-          lastQuotaAt = Date.now();
+          const nextQuota = { quotaGroups, cloudPaygo };
+          const nextKey = JSON.stringify(nextQuota);
+          if (quotaKey !== nextKey) {
+            cachedQuota = nextQuota;
+            quotaKey = nextKey;
+          }
         }
       } catch {}
       return cachedQuota;
-    })();
-    try { return await quotaInFlight; }
-    finally { quotaInFlight = null; }
+    })().finally(() => {
+      lastQuotaAt = Date.now();
+      quotaInFlight = null;
+    });
+    return hasPreviousQuota ? cachedQuota : quotaInFlight;
   };
 }
 
@@ -88,6 +99,7 @@ export const EMPTY_DATA = Object.freeze({
   },
   tokens: { total: 0, mainTotal: 0, subagentTotal: 0, uncached: 0, cached: 0, output: 0, thinking: 0, cacheHitPct: null },
   context: { usedTokens: 0, maxTokens: 0, usedPct: 0, categories: [], breakdownTotal: 0 },
+  cacheActivity: null,
   subagents: [],
   turns: [],
 });
@@ -104,6 +116,16 @@ export function createTelemetryController({
   readSettings = () => settingsStore.read(),
 } = {}) {
   let lastDeckConvId = '';
+  const versions = new WeakMap();
+  const boot = Date.now().toString(36) + '-' + process.pid;
+  let nextVersion = 0;
+  let prefsKey = '';
+  let prefsVersion = 0;
+  function versionOf(value) {
+    if (!value || typeof value !== 'object') return 0;
+    if (!versions.has(value)) versions.set(value, ++nextVersion);
+    return versions.get(value);
+  }
 
   return async function getTelemetry(convId, opts = false) {
     const exact = typeof opts === 'boolean' ? opts : Boolean(opts?.exact);
@@ -125,11 +147,18 @@ export function createTelemetryController({
     const dbPath = targetId ? join(convDir, `${targetId}.db`) : '';
     const data = dbPath && existsSync(dbPath) ? (readSnapshot(dbPath) || EMPTY_DATA) : EMPTY_DATA;
     const quota = await getQuota();
+    const prefs = readSettings();
+    const nextPrefsKey = JSON.stringify(prefs);
+    if (nextPrefsKey !== prefsKey) {
+      prefsKey = nextPrefsKey;
+      prefsVersion++;
+    }
     return {
       conversationId: targetId,
+      revision: [boot, versionOf(data), versionOf(quota), prefsVersion].join(':'),
       ...data,
       ...quota,
-      prefs: readSettings(),
+      prefs,
     };
   };
 }
@@ -155,10 +184,12 @@ if (isMain && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   const app = new SidecarApp();
   const sidebarHtml = renderSidebarHtml();
   app.page('/', () => sidebarHtml);
-  app.api('/api/telemetry', async (data) => ({
-    ...await getTelemetry(data?.conversationId || app.config.conversationId, false),
-    cdp: injector?.status?.() || { cdpState: 'unknown', matchedTurnFooters: 0 },
-  }), 'GET');
+  app.api('/api/telemetry', async (data) => {
+    const telemetry = await getTelemetry(data?.conversationId || app.config.conversationId, false);
+    const cdp = injector?.status?.() || { cdpState: 'unknown', matchedTurnFooters: 0 };
+    const revision = [telemetry.conversationId, telemetry.revision, cdp.cdpState, cdp.matchedTurnFooters].join(':');
+    return revision === data?.since ? { unchanged: true } : { ...telemetry, revision, cdp };
+  }, 'GET');
   app.api('/api/usage-stats', async (data) => ({
     ...await usageStatsCollector.readStats({ forceRefresh: Boolean(data?.force === '1' || data?.force === true) }),
     prefs: settingsStore.read(),
