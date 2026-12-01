@@ -252,13 +252,66 @@ function parseStep(row) {
   };
 }
 
-function generationStepTime(gen, stepTimes) {
+export function generationStepTiming(gen, stepsByIndex) {
   let startedAtMs = null;
+  let endedAtMs = null;
+  let firstStepIndex = Infinity;
+  let lastStepIndex = -1;
   for (const idx of gen.stepIndices) {
-    const time = stepTimes.get(idx);
-    if (time && (!startedAtMs || time < startedAtMs)) startedAtMs = time;
+    const step = stepsByIndex.get(idx);
+    if (!step) continue;
+    firstStepIndex = Math.min(firstStepIndex, idx);
+    lastStepIndex = Math.max(lastStepIndex, idx);
+    const start = step.createdAtMs;
+    const end = step.endedAtMs;
+    if (Number.isFinite(start) && start > 0 && (!startedAtMs || start < startedAtMs)) startedAtMs = start;
+    if (Number.isFinite(end) && end > 0 && end >= (start || 0) && (!endedAtMs || end > endedAtMs)) endedAtMs = end;
   }
-  return startedAtMs;
+  if (endedAtMs && startedAtMs && endedAtMs < startedAtMs) endedAtMs = null;
+  if (!endedAtMs && startedAtMs) {
+    const durationMs = Math.round(1000 * (Math.max(0, gen.ttft || 0) + Math.max(0, gen.streaming || 0)));
+    if (Number.isFinite(durationMs) && durationMs > 0) endedAtMs = startedAtMs + durationMs;
+  }
+  return { startedAtMs, endedAtMs, firstStepIndex, lastStepIndex };
+}
+
+export function isCompletedCompaction(step) {
+  return step.stepType === 23 && (step.status === 3 || step.status === 5);
+}
+
+function compactionFollowsGeneration(step, gen) {
+  if (!step || !gen) return false;
+  const lastStep = gen.stepIndices.length ? Math.max(...gen.stepIndices) : gen.lastStepIndex;
+  if (lastStep >= 0) return step.idx >= lastStep;
+  const compactedAt = step.endedAtMs || step.createdAtMs;
+  const generatedAt = gen.endedAtMs || gen.startedAtMs;
+  return Boolean(compactedAt && generatedAt && compactedAt >= generatedAt);
+}
+
+function describeCacheActivity(gens, latest, compaction) {
+  if (!latest) return null;
+  const sameModel = g => latest.modelId && g.modelId
+    ? g.modelId === latest.modelId
+    : Boolean(latest.model && g.model === latest.model);
+  const lastHit = gens.findLast(g => g.latestCached > 0 && sameModel(g));
+  const lastReported = latest.contextTokens > 0 ? latest : gens.findLast(g => g.contextTokens > 0 && sameModel(g));
+  const compacted = compaction && (!lastReported || compactionFollowsGeneration(compaction, lastReported));
+  let status = 'unknown';
+  if (compacted) status = 'compacted';
+  else if (latest.latestCached > 0) status = 'hit';
+  else if (latest.latestUncached > 0) status = 'miss';
+  return {
+    status,
+    atMs: latest.endedAtMs || latest.startedAtMs,
+    lastHitAtMs: lastHit?.endedAtMs || lastHit?.startedAtMs || null,
+    hadHit: Boolean(lastHit),
+    model: latest.model,
+    modelId: latest.modelId,
+    cachedTokens: latest.latestCached,
+    uncachedTokens: latest.latestUncached,
+    contextTokens: latest.contextTokens,
+    compactedAfterHit: compactionFollowsGeneration(compaction, lastHit),
+  };
 }
 
 function addGenerationToTurn(turn, gen) {
@@ -472,7 +525,7 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
         if (SUBAGENT_TOOLS.has(step.toolName)) {
           targetIdxs.push(step.idx);
           subagentToolsByStep.set(step.idx, step.toolName);
-        } else if (step.stepType === 23 && (step.status === 3 || step.status === 5)) {
+        } else if (isCompletedCompaction(step)) {
           targetIdxs.push(step.idx);
         }
       }
@@ -529,10 +582,11 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
 
   const genOptions = { includeContext: includeTurns };
   const parsedGens = genRows.map(r => parseGenRow(r.idx, r.data, genOptions)).filter(Boolean);
-  const stepTimes = new Map(parsedSteps.map(step => [step.idx, step.createdAtMs]));
+  const stepsByIndex = new Map(parsedSteps.map(step => [step.idx, step]));
   const userSteps = parsedSteps.filter(s => s.stepType === 14 && s.status !== 11);
   const checkpointIdxs = parsedSteps.filter(s => s.stepType === 23).map(s => s.idx);
-  const compactionsCount = parsedSteps.filter(s => s.stepType === 23 && (s.status === 3 || s.status === 5)).length;
+  const completedCompactions = parsedSteps.filter(isCompletedCompaction);
+  const compactionsCount = completedCompactions.length;
   const isStreaming = parsedSteps.some(s => s.stepType !== 14 && ACTIVE_STATUSES.has(s.status));
 
   let uncached = 0;
@@ -549,12 +603,15 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
   let latestBreakdown = null;
   let latestModel = '';
   let latestModelId = '';
+  let latestModelGen = null;
   let prevContextTokens = 0;
   let lastCheckpointIdx = -1;
   const modelMap = new Map();
 
   for (const g of parsedGens) {
-    g.startedAtMs = generationStepTime(g, stepTimes);
+    const timing = generationStepTiming(g, stepsByIndex);
+    g.startedAtMs = timing.startedAtMs;
+    g.endedAtMs = timing.endedAtMs;
     uncached += g.uncached;
     cached += g.cached;
     output += g.output;
@@ -592,21 +649,13 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
     if (g.model || g.modelId) {
       latestModel = g.model || g.modelId;
       latestModelId = g.modelId;
+      latestModelGen = g;
     }
   }
 
-  // A completed generation can report a cache miss. Only a reported read
-  // proves that this model used a cached prefix at the time of the call.
-  const latestCacheRead = includeTurns && latestModel && parsedGens.findLast(g => {
-    if (g.latestCached <= 0) return false;
-    return latestModelId && g.modelId ? g.modelId === latestModelId : g.model === latestModel;
-  });
-  const latestCacheActivity = latestCacheRead ? {
-    atMs: latestCacheRead.startedAtMs,
-    model: latestCacheRead.model,
-    modelId: latestCacheRead.modelId,
-    cachedTokens: latestCacheRead.latestCached,
-  } : null;
+  const latestCacheActivity = includeTurns
+    ? describeCacheActivity(parsedGens, latestModelGen, completedCompactions.at(-1))
+    : null;
 
   const toolIntervals = [];
   for (const s of parsedSteps) {
@@ -644,7 +693,7 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
         turnStepsCount++;
         if (s.stepType !== 14 && ACTIVE_STATUSES.has(s.status)) hasActive = true;
         if (s.stepType === 15 && (s.status === 3 || s.status === 5)) hasPlannerDone = true;
-        if (s.stepType === 23 && (s.status === 3 || s.status === 5)) turnCompactions++;
+        if (isCompletedCompaction(s)) turnCompactions++;
         if (s.endedAtMs && s.endedAtMs > maxEndedAtMs) maxEndedAtMs = s.endedAtMs;
         if (!NON_TOOL_STEPS.has(s.stepType) && s.createdAtMs && s.endedAtMs && s.endedAtMs >= s.createdAtMs) {
           turnToolIntervals.push([s.createdAtMs, s.endedAtMs]);
@@ -729,7 +778,7 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
     modelMap,
     turns,
     selfIds,
-    stepTimes,
+    stepsByIndex,
     parsedSteps,
     parsedGens,
     subagentRefs: [...refMap.values()],
@@ -779,7 +828,7 @@ function addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, lat
     }
   }
   for (const gen of snap.parsedGens) {
-    const atMs = gen.startedAtMs || snap.stepTimes.get(gen.lastStepIndex);
+    const atMs = gen.startedAtMs || snap.stepsByIndex.get(gen.lastStepIndex)?.createdAtMs;
     const turn = getActivityTurn(timeline, atMs, launchTurn, fallbackTurn);
     if (!turn) continue;
     addGenerationToTurn(turn, gen);
@@ -885,8 +934,8 @@ export function buildConversationTelemetry(dbPath, trackDep, readChild) {
     addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, latestTurn);
 
     for (const childRef of snap.subagentRefs) {
-      const childLaunch = snap.stepTimes.get(childRef.launchedAtStep);
-      const firstSeen = snap.stepTimes.get(childRef.seenAtStep);
+      const childLaunch = snap.stepsByIndex.get(childRef.launchedAtStep)?.createdAtMs;
+      const firstSeen = snap.stepsByIndex.get(childRef.seenAtStep)?.createdAtMs;
       pending.push({
         ref: childRef,
         depth: depth + 1,

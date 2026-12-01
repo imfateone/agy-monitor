@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureLoopbackNoProxy, installEpipeGuard } from './host_bridge.mjs';
 import { startMonitorInjector } from './injector.mjs';
+import { modelKey } from './monitor_display.mjs';
 import { startSelfReloadWatcher } from './reload.mjs';
 import { createSettingsStore } from './settings.mjs';
 import { buildConversationTelemetry, createSnapshotCache, resolveLatestConversationId } from './telemetry.mjs';
@@ -100,6 +101,7 @@ export const EMPTY_DATA = Object.freeze({
   tokens: { total: 0, mainTotal: 0, subagentTotal: 0, uncached: 0, cached: 0, output: 0, thinking: 0, cacheHitPct: null },
   context: { usedTokens: 0, maxTokens: 0, usedPct: 0, categories: [], breakdownTotal: 0 },
   cacheActivity: null,
+  cacheProfile: null,
   subagents: [],
   turns: [],
 });
@@ -114,6 +116,7 @@ export function createTelemetryController({
   resolveLatest = (d) => resolveLatestConversationId(d),
   getQuota = createQuotaFetcher(),
   readSettings = () => settingsStore.read(),
+  getCacheSurvival = () => null,
 } = {}) {
   let lastDeckConvId = '';
   const versions = new WeakMap();
@@ -146,8 +149,12 @@ export function createTelemetryController({
 
     const dbPath = targetId ? join(convDir, `${targetId}.db`) : '';
     const data = dbPath && existsSync(dbPath) ? (readSnapshot(dbPath) || EMPTY_DATA) : EMPTY_DATA;
-    const quota = await getQuota();
     const prefs = readSettings();
+    const cacheModel = modelKey(data.session?.modelId) || modelKey(data.session?.model);
+    const cacheAuto = (prefs.cacheTtlPreset ?? 'auto') === 'auto' && prefs.cacheExpiryMode !== 'off';
+    const profiles = cacheModel && cacheAuto ? getCacheSurvival() : null;
+    const cacheProfile = profiles && Object.hasOwn(profiles, cacheModel) ? profiles[cacheModel] : null;
+    const quota = await getQuota();
     const nextPrefsKey = JSON.stringify(prefs);
     if (nextPrefsKey !== prefsKey) {
       prefsKey = nextPrefsKey;
@@ -155,15 +162,16 @@ export function createTelemetryController({
     }
     return {
       conversationId: targetId,
-      revision: [boot, versionOf(data), versionOf(quota), prefsVersion].join(':'),
+      revision: [boot, versionOf(data), versionOf(quota), prefsVersion, JSON.stringify(cacheProfile)].join(':'),
       ...data,
       ...quota,
+      cacheProfile,
       prefs,
     };
   };
 }
 
-const getTelemetry = createTelemetryController();
+const getTelemetry = createTelemetryController({ getCacheSurvival: () => usageStatsCollector.peekCacheSurvival() });
 
 const isMain = (() => {
   try {
@@ -190,10 +198,12 @@ if (isMain && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const revision = [telemetry.conversationId, telemetry.revision, cdp.cdpState, cdp.matchedTurnFooters].join(':');
     return revision === data?.since ? { unchanged: true } : { ...telemetry, revision, cdp };
   }, 'GET');
-  app.api('/api/usage-stats', async (data) => ({
-    ...await usageStatsCollector.readStats({ forceRefresh: Boolean(data?.force === '1' || data?.force === true) }),
-    prefs: settingsStore.read(),
-  }), 'GET');
+  app.api('/api/usage-stats', async (data) => {
+    const { cacheSurvivalByModel, ...stats } = await usageStatsCollector.readStats({
+      forceRefresh: Boolean(data?.force === '1' || data?.force === true),
+    });
+    return { ...stats, prefs: settingsStore.read() };
+  }, 'GET');
   app.api('/api/settings', () => settingsStore.read(), 'GET');
   app.api('/api/settings', (data) => settingsStore.update(data), 'POST');
   app.run();

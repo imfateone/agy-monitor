@@ -3,10 +3,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { CACHE_IDLE_BUCKETS, CACHE_MIN_BUCKET_SAMPLES, CACHE_WARM_RATE, cacheIdleBucketIndex, modelKey } from './monitor_display.mjs';
 import { parsePbMap, parseTimestampMs } from './pb.mjs';
-import { isTransientSqliteLockError, parseGenRow, stampDb } from './telemetry.mjs';
+import { generationStepTiming, isCompletedCompaction, isTransientSqliteLockError, parseGenRow, stampDb } from './telemetry.mjs';
 
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const STEP_TS_FIELDS = new Set([1, 7, 8]);
 const USAGE_GEN_OPTIONS = { includeContext: false };
 
@@ -170,11 +171,47 @@ function accumulateModelStat(targetMap, modelName, gen) {
   cur.timedModelSec += gen.timedModelSec;
 }
 
+function getCacheBuckets(byModel, model) {
+  if (!byModel.has(model)) byModel.set(model, CACHE_IDLE_BUCKETS.map(() => [0, 0]));
+  return byModel.get(model);
+}
+
+function recordCacheReuse(byModel, previous, gen, timing, stepsByIndex) {
+  if (!previous || !timing.startedAtMs || !previous.timing.endedAtMs) return;
+  const earlier = previous.gen;
+  // The display label can carry a reasoning setting that is absent from the ID.
+  if (earlier.modelId !== gen.modelId || earlier.model !== gen.model) return;
+  if (earlier.contextTokens < 4096 || gen.contextTokens < earlier.contextTokens / 2) return;
+  if (previous.timing.lastStepIndex >= timing.firstStepIndex) return;
+  const lastCompaction = stepsByIndex.get(timing.lastStepIndex)?.compactionIndex ?? -1;
+  if (lastCompaction >= previous.timing.lastStepIndex) return;
+  const bucket = cacheIdleBucketIndex((timing.startedAtMs - previous.timing.endedAtMs) / 1000);
+  const model = modelKey(gen.modelId) || modelKey(gen.model);
+  if (bucket < 0 || !model) return;
+  const counts = getCacheBuckets(byModel, model)[bucket];
+  // Reusing a short shared system prefix alone does not preserve the previous context.
+  if (gen.latestCached >= earlier.contextTokens / 2) counts[0]++;
+  counts[1]++;
+}
+
+function summarizeCacheBuckets(buckets) {
+  let safeWindowSec = null;
+  // The broad final bucket is useful as an observation, with no contiguous
+  // window estimate across the full 1–24 hour range.
+  for (let i = 0; i < buckets.length - 1; i++) {
+    const [hits, count] = buckets[i];
+    if (count < CACHE_MIN_BUCKET_SAMPLES || hits / count < CACHE_WARM_RATE) break;
+    safeWindowSec = CACHE_IDLE_BUCKETS[i];
+  }
+  return { totalSamples: buckets.reduce((n, [, count]) => n + count, 0), buckets, safeWindowSec };
+}
+
 function scanDbForUsage(dbPath) {
   const fallbackMs = statSync(dbPath).mtimeMs;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   let stepRows = [];
   let genRows = [];
+  let hasStepState = false;
   try {
     let inTx = false;
     try {
@@ -185,10 +222,15 @@ function scanDbForUsage(dbPath) {
       );
       if (!tables.has('gen_metadata')) {
         db.exec('COMMIT');
-        return { days: {}, hours: {} };
+        return { days: {}, hours: {}, cacheBuckets: {} };
       }
       if (tables.has('steps')) {
-        stepRows = db.prepare('SELECT idx, metadata FROM steps ORDER BY idx ASC').all();
+        const columns = new Set(db.prepare('PRAGMA table_info(steps)').all().map(row => row.name));
+        hasStepState = columns.has('step_type') && columns.has('status');
+        const sql = hasStepState
+          ? 'SELECT idx, metadata, step_type AS stepType, status FROM steps ORDER BY idx ASC'
+          : 'SELECT idx, metadata FROM steps ORDER BY idx ASC';
+        stepRows = db.prepare(sql).all();
       }
       genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
       db.exec('COMMIT');
@@ -203,18 +245,31 @@ function scanDbForUsage(dbPath) {
     db.close();
   }
 
-  const stepTs = new Map();
+  const stepsByIndex = new Map();
+  let compactionIndex = -1;
   for (const s of stepRows) {
-    if (!s.metadata) continue;
+    if (isCompletedCompaction(s)) compactionIndex = s.idx;
     const f = parsePbMap(s.metadata, STEP_TS_FIELDS);
-    const tsMs = parseTimestampMs(f.get(1)?.[0]) || parseTimestampMs(f.get(8)?.[0]) || parseTimestampMs(f.get(7)?.[0]);
-    if (Number.isFinite(tsMs) && tsMs > 0) stepTs.set(s.idx, tsMs);
+    const start = parseTimestampMs(f.get(1)?.[0]);
+    const end = parseTimestampMs(f.get(8)?.[0]) || parseTimestampMs(f.get(7)?.[0]);
+    stepsByIndex.set(s.idx, {
+      createdAtMs: Number.isFinite(start) && start > 0 ? start : null,
+      endedAtMs: Number.isFinite(end) && end > 0 ? end : null,
+      compactionIndex,
+    });
   }
 
   const days = {};
   const hours = {};
+  const cacheBuckets = new Map();
+  let previous = null;
   for (const r of genRows) {
     const pg = parseGenRow(r.idx, r.data, USAGE_GEN_OPTIONS);
+    if (hasStepState) {
+      const timing = pg ? generationStepTiming(pg, stepsByIndex) : null;
+      if (pg) recordCacheReuse(cacheBuckets, previous, pg, timing, stepsByIndex);
+      previous = pg ? { gen: pg, timing } : null;
+    }
     if (!pg) continue;
     const uncached = pg.uncached || 0;
     const cached = pg.cached || 0;
@@ -236,15 +291,14 @@ function scanDbForUsage(dbPath) {
 
     let tsMs = 0;
     for (const si of pg.stepIndices) {
-      if (stepTs.has(si)) {
-        tsMs = stepTs.get(si);
-        break;
-      }
+      const step = stepsByIndex.get(si);
+      tsMs = step?.createdAtMs || step?.endedAtMs;
+      if (tsMs) break;
     }
-    if (!tsMs && pg.lastStepIndex >= 0 && stepTs.has(pg.lastStepIndex)) {
-      tsMs = stepTs.get(pg.lastStepIndex);
+    if (!tsMs) {
+      const step = stepsByIndex.get(pg.lastStepIndex);
+      tsMs = step?.createdAtMs || step?.endedAtMs || fallbackMs;
     }
-    if (!tsMs) tsMs = fallbackMs;
 
     const dt = new Date(tsMs);
     const ymd = formatLocalYmd(tsMs);
@@ -272,7 +326,7 @@ function scanDbForUsage(dbPath) {
     if (!hours[hourKey]) hours[hourKey] = {};
     accumulateModelStat(hours[hourKey], modelName, entry);
   }
-  return { days, hours };
+  return { days, hours, cacheBuckets: Object.fromEntries(cacheBuckets) };
 }
 
 function makeEmptyBucket() {
@@ -320,6 +374,7 @@ export function createUsageStatsCollector({
 } = {}) {
   let cache = { version: CACHE_VERSION, tz: '', files: {} };
   let loaded = false;
+  let needsUpgrade = false;
   let lastResult = null;
 
   function ensureLoaded() {
@@ -327,8 +382,9 @@ export function createUsageStatsCollector({
     loaded = true;
     try {
       const raw = JSON.parse(readFileSync(cacheFile, 'utf8'));
-      if (raw?.version === CACHE_VERSION && raw.files && typeof raw.files === 'object') {
+      if ((raw?.version === CACHE_VERSION || raw?.version === 3) && raw.files && typeof raw.files === 'object') {
         cache = { version: CACHE_VERSION, tz: typeof raw.tz === 'string' ? raw.tz : '', files: raw.files };
+        needsUpgrade = raw.version !== CACHE_VERSION;
       }
     } catch {}
   }
@@ -340,11 +396,12 @@ export function createUsageStatsCollector({
       tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmp, JSON.stringify(cache), 'utf8');
       renameSync(tmp, cacheFile);
-      tmp = '';
+      return true;
     } catch {
       if (tmp) {
         try { unlinkSync(tmp); } catch {}
       }
+      return false;
     }
   }
 
@@ -353,7 +410,7 @@ export function createUsageStatsCollector({
     const todayYmd = formatLocalYmd(nowMs);
     const keepSinceYmd = addLocalDaysYmd(todayYmd, -7);
     const tzSig = getLocalTzSignature(nowMs);
-    let dirty = false;
+    let dirty = needsUpgrade;
 
     if (cache.tz !== tzSig) {
       const hadTz = Boolean(cache.tz);
@@ -387,7 +444,7 @@ export function createUsageStatsCollector({
       const stamp = stampDb(fullPath);
       if (!stamp) continue;
       const prev = cache.files[file];
-      if (!forceRefresh && prev && prev.stamp === stamp && !prev.archived) continue;
+      if (!forceRefresh && prev?.stamp === stamp && !prev.archived && prev.cacheBuckets) continue;
 
       try {
         const scanned = scanDbForUsage(fullPath);
@@ -395,18 +452,19 @@ export function createUsageStatsCollector({
           stamp,
           days: scanned.days,
           hours: pruneHoursMap(scanned.hours, keepSinceYmd),
+          cacheBuckets: scanned.cacheBuckets,
         };
         dirty = true;
       } catch (err) {
         if (isTransientSqliteLockError(err)) {
           // Keep last valid snapshot if database is temporarily locked by writer
         } else if (!prev) {
-          cache.files[file] = { stamp, days: {}, hours: {} };
+          cache.files[file] = { stamp, days: {}, hours: {}, cacheBuckets: {} };
         }
       }
     }
 
-    if (dirty) persist();
+    if (dirty && persist()) needsUpgrade = false;
     if (!dirty && lastResult?.todayYmd === todayYmd && lastResult.dbCount === dbFiles.length) {
       return lastResult;
     }
@@ -414,6 +472,7 @@ export function createUsageStatsCollector({
     const days = {};
     const todayHours = Array.from({ length: 24 }, (_, hour) => ({ hour, ...makeEmptyBucket() }));
     const todayPrefix = `${todayYmd}|`;
+    const cacheBuckets = new Map();
 
     for (const entry of Object.values(cache.files)) {
       if (!entry) continue;
@@ -428,6 +487,16 @@ export function createUsageStatsCollector({
           mergeBucketModels(todayHours[hr], modelMap);
         }
       }
+      for (const [model, buckets] of Object.entries(entry.cacheBuckets || {})) {
+        if (!Array.isArray(buckets)) continue;
+        const merged = getCacheBuckets(cacheBuckets, model);
+        for (let i = 0; i < merged.length; i++) {
+          const [hits, count] = Array.isArray(buckets[i]) ? buckets[i] : [];
+          if (!Number.isSafeInteger(hits) || !Number.isSafeInteger(count) || hits < 0 || count < hits) continue;
+          merged[i][0] += hits;
+          merged[i][1] += count;
+        }
+      }
     }
 
     lastResult = {
@@ -437,6 +506,7 @@ export function createUsageStatsCollector({
       dbCount: dbFiles.length,
       days,
       todayHours,
+      cacheSurvivalByModel: Object.fromEntries([...cacheBuckets].map(([model, buckets]) => [model, summarizeCacheBuckets(buckets)])),
     };
     return lastResult;
   }
@@ -448,6 +518,7 @@ export function createAsyncUsageStatsCollector({
   convDir = join(homedir(), '.gemini', 'antigravity', 'conversations'),
   cacheFile = join(homedir(), '.gemini', 'config', 'agy-monitor', 'usage-stats-cache.json'),
   staleMs = 5000,
+  warmMs = 300000,
 } = {}) {
   let lastSnapshot = null;
   let lastFreshAt = 0;
@@ -457,7 +528,8 @@ export function createAsyncUsageStatsCollector({
   const pending = new Map();
   let inFlight = null;
   let closed = false;
-  let syncFallback = null;
+  let warmTimer = null;
+  let lastWarmAttemptAt = 0;
 
   function ensureWorker() {
     if (worker) return worker;
@@ -474,6 +546,7 @@ export function createAsyncUsageStatsCollector({
     const onFail = (err) => {
       if (worker === w) worker = null;
       for (const [id, cb] of pending) {
+        if (cb.worker !== w) continue;
         pending.delete(id);
         cb.reject(err instanceof Error ? err : new Error(String(err || 'worker exited')));
       }
@@ -493,20 +566,17 @@ export function createAsyncUsageStatsCollector({
     const job = (async () => {
       if (previous) await previous.catch(() => {});
       if (closed) throw new Error('collector closed');
-      let data;
-      try {
-        const w = ensureWorker();
-        const id = nextId++;
-        data = await new Promise((resolve, reject) => {
-          pending.set(id, { resolve, reject });
+      const w = ensureWorker();
+      const id = nextId++;
+      const data = await new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject, worker: w });
+        try {
           w.postMessage({ id, nowMs, forceRefresh });
-        });
-      } catch (err) {
-        if (closed) throw err;
-        // Graceful fallback only if worker cannot be spawned in host environment
-        if (!syncFallback) syncFallback = createUsageStatsCollector({ convDir, cacheFile });
-        data = syncFallback.readStats({ nowMs, forceRefresh });
-      }
+        } catch (err) {
+          pending.delete(id);
+          reject(err);
+        }
+      });
       lastSnapshot = data;
       lastFreshAt = Date.now();
       lastTz = getLocalTzSignature(nowMs);
@@ -525,11 +595,30 @@ export function createAsyncUsageStatsCollector({
     if (!forceRefresh && lastSnapshot?.todayYmd === todayYmd && lastTz === tzSig && Date.now() - lastFreshAt < staleMs) {
       return lastSnapshot;
     }
-    return runWorkerScan({ nowMs, forceRefresh, key: todayYmd + '|' + tzSig });
+    try {
+      return await runWorkerScan({ nowMs, forceRefresh, key: todayYmd + '|' + tzSig });
+    } catch (err) {
+      if (!closed && !forceRefresh && lastSnapshot?.todayYmd === todayYmd && lastTz === tzSig) return lastSnapshot;
+      throw err;
+    }
+  }
+
+  function peekCacheSurvival() {
+    if (!closed && !inFlight && !warmTimer && Date.now() - Math.max(lastFreshAt, lastWarmAttemptAt) >= warmMs) {
+      warmTimer = setImmediate(() => {
+        warmTimer = null;
+        if (closed || inFlight) return;
+        lastWarmAttemptAt = Date.now();
+        void readStats().catch(() => {});
+      });
+      warmTimer.unref();
+    }
+    return lastSnapshot?.cacheSurvivalByModel ?? null;
   }
 
   async function close() {
     closed = true;
+    if (warmTimer) clearImmediate(warmTimer);
     for (const [id, cb] of pending) {
       pending.delete(id);
       cb.reject(new Error('collector closed'));
@@ -541,5 +630,5 @@ export function createAsyncUsageStatsCollector({
     }
   }
 
-  return { readStats, close };
+  return { readStats, peekCacheSurvival, close };
 }

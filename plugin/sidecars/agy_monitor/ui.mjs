@@ -99,7 +99,10 @@ export function renderSidebarHtml() {
     .cache-clock { align-self: flex-start; padding: 2px 0; color: var(--muted-foreground); font: inherit; }
     button.cache-clock { border: 0; background: transparent; cursor: pointer; }
     button.cache-clock:hover { text-decoration: underline; }
-    .cache-clock[data-window-ended="true"] { color: light-dark(#92400e, #fbbf24); }
+    .cache-clock[data-cache-level="warm"] { color: light-dark(#356449, #92baa1); }
+    .cache-clock[data-cache-level="cooling"] { color: light-dark(#7b5f31, #c9af7e); }
+    .cache-clock[data-cache-level="cold"], .cache-clock[data-window-ended="true"] { color: light-dark(#885339, #d0a38e); }
+    .cache-clock[data-cache-level="miss"] { color: light-dark(#824b49, #d5a09d); }
     .q-lbl { font-size: 11px; color: var(--muted-foreground, light-dark(#71717a, #a1a1aa)); font-weight: 500; }
     .q-pct { font-weight: 600; font-variant-numeric: tabular-nums; }
     .q-pct.warn { color: #d97706; }
@@ -252,8 +255,8 @@ export function renderSidebarHtml() {
         optTurn: '每轮结束底部用量胶囊', optTurnDesc: '在每条 AI 回复操作栏旁显示 用量 XXX tok',
         optQuota: '在侧栏显示模型配额', optCost: '在用量统计显示等效 API 费用估算', optCostDesc: '按公开参考单价折算花费及缓存节省金额（仅供参考）', optLang: '显示语言',
         optFooterQuota: '在底部显示当前模型配额', quotaActive: '当前模型', quotaUnavailable: '宿主未上报当前模型的额度',
-        optCacheMode: '缓存时间显示', optCacheTtl: '缓存参考窗口', cacheRemaining: '参考剩余时间', cacheElapsed: '距上次命中', cacheOff: '关闭', cacheAuto: '自动（距上次命中）',
-        cacheToggle: '点击切换参考剩余时间与距上次命中',
+        optCacheMode: '缓存时间显示', optCacheTtl: '缓存参考窗口', cacheRemaining: '参考剩余时间', cacheElapsed: '闲置时间', cacheOff: '关闭', cacheAuto: '自动（闲置与状态）',
+        cacheToggle: '点击切换参考剩余时间与闲置时间',
         uRangeToday: '本日', uRangeWeek: '本周', uRangeMonth: '本月', uRangeAll: '全部',
         uModeCal: '月历', uModeBar: '柱状图', uModeHeat: '热力图',
         uStackModel: '按模型', uStackType: '按构成',
@@ -290,8 +293,8 @@ export function renderSidebarHtml() {
         optTurn: 'Per-turn completion pill', optTurnDesc: 'Show token pill beside each assistant reply footer',
         optQuota: 'Show model quotas in sidebar', optCost: 'Show equivalent API cost in Usage', optCostDesc: 'Estimate reference USD cost and cache savings', optLang: 'Language',
         optFooterQuota: 'Show current model quota in footer', quotaActive: 'Current model', quotaUnavailable: 'No quota was reported for the current model',
-        optCacheMode: 'Cache time display', optCacheTtl: 'Cache reference window', cacheRemaining: 'Reference time left', cacheElapsed: 'Time since last hit', cacheOff: 'Off', cacheAuto: 'Auto (time since last hit)',
-        cacheToggle: 'Switch between reference time left and time since the last hit',
+        optCacheMode: 'Cache time display', optCacheTtl: 'Cache reference window', cacheRemaining: 'Reference time left', cacheElapsed: 'Idle time', cacheOff: 'Off', cacheAuto: 'Auto (idle time and status)',
+        cacheToggle: 'Switch between reference time left and idle time',
         uRangeToday: 'Today', uRangeWeek: 'Week', uRangeMonth: 'Month', uRangeAll: 'All',
         uModeCal: 'Calendar', uModeBar: 'Bar', uModeHeat: 'Heatmap',
         uStackModel: 'By Model', uStackType: 'By Type',
@@ -435,6 +438,11 @@ export function renderSidebarHtml() {
           if (cacheButton.textContent !== reading.text) cacheButton.textContent = reading.text;
           const windowEnded = String(Boolean(reading.windowEnded));
           if (cacheButton.dataset.windowEnded !== windowEnded) cacheButton.dataset.windowEnded = windowEnded;
+          if (cacheButton.dataset.cacheLevel !== reading.level) cacheButton.dataset.cacheLevel = reading.level;
+          const title = reading.canSwitch
+            ? reading.title + ' ' + I18N[lastData.prefs?.language === 'en' ? 'en' : 'zh-CN'].cacheToggle
+            : reading.title;
+          if (cacheButton.title !== title) cacheButton.title = title;
         }
       }
       updateQuotaResetTimes(overview, lastData.prefs?.language === 'en');
@@ -495,7 +503,8 @@ export function renderSidebarHtml() {
       const cacheReading = cacheExpiryDisplay(d);
       let cacheRow = '';
       if (cacheReading) {
-        const attrs = ' class="cache-clock" data-cache-clock data-window-ended="' + Boolean(cacheReading.windowEnded) + '"';
+        const attrs = ' class="cache-clock" data-cache-clock data-cache-level="' + cacheReading.level
+          + '" data-window-ended="' + Boolean(cacheReading.windowEnded) + '"';
         const label = esc(cacheReading.text);
         cacheRow = cacheReading.canSwitch
           ? '<button type="button"' + attrs + ' title="' + esc(cacheReading.title + ' ' + L.cacheToggle) + '">' + label + '</button>'

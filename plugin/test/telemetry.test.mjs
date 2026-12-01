@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fmtCompact, fmtDur, fmtExact, fmtPct, fmtTps, esc } from '../sidecars/agy_monitor/pb.mjs';
 import { buildConversationTelemetry, createSnapshotCache, mergeIntervalsSec, parseGenRow } from '../sidecars/agy_monitor/telemetry.mjs';
 import { normalizeSettings, createSettingsStore } from '../sidecars/agy_monitor/settings.mjs';
-import { cacheExpiryDisplay, matchQuotaGroup, parseQuotaBuckets } from '../sidecars/agy_monitor/monitor_display.mjs';
+import { cacheExpiryDisplay, getMonitorDisplayScript, matchQuotaGroup, parseQuotaBuckets } from '../sidecars/agy_monitor/monitor_display.mjs';
 import { buildRuntimeBundle, matchTurnBarsToCompleted, parseRelativeAgeMs, startMonitorInjector } from '../sidecars/agy_monitor/injector.mjs';
 import { renderSidebarHtml } from '../sidecars/agy_monitor/ui.mjs';
 import { createTelemetryController, EMPTY_DATA } from '../sidecars/agy_monitor/server.mjs';
@@ -419,7 +419,8 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
     assert.equal(snap3.turns[1].subagentTokens, 1000);
     assert.equal(snap3.turns[1].subagents.find(x => x.id === childId).totalTokens, 400);
     assert.equal(snap3.tokens.subagentTotal, expectedSubTok + 400);
-    assert.equal(snap3.cacheActivity.atMs, 2000000);
+    assert.equal(snap3.cacheActivity.atMs, 2003000);
+    assert.equal(snap3.cacheActivity.status, 'hit');
     assert.equal(snap3.cacheActivity.modelId, 'gemini-4-hydrogen');
 
     const mainWriter = new DatabaseSync(mainPath);
@@ -431,7 +432,7 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
         stepIdxs: [9], uncached: 2000, cached: 1000, out: 200, ttftSec: 1, streamSec: 1,
         model: 'Claude Sonnet 4.6', modelId: 'claude-sonnet-4-6',
       }));
-      assert.equal(cache.read(mainPath).cacheActivity.atMs, 2010000);
+      assert.equal(cache.read(mainPath).cacheActivity.atMs, 2011000);
 
       insertStep.run(10, 15, 3, stepMeta(2020, 2021), null);
       insertGen.run(5, makeGen({
@@ -439,8 +440,10 @@ test('buildConversationTelemetry aggregates multi-model turns, nested/compaction
         model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen',
       }));
       const afterMiss = cache.read(mainPath);
-      assert.equal(afterMiss.cacheActivity.atMs, 2000000);
-      assert.equal(afterMiss.cacheActivity.cachedTokens, 17000);
+      assert.equal(afterMiss.cacheActivity.atMs, 2021000);
+      assert.equal(afterMiss.cacheActivity.lastHitAtMs, 2003000);
+      assert.equal(afterMiss.cacheActivity.cachedTokens, 0);
+      assert.equal(afterMiss.cacheActivity.status, 'miss');
 
       insertGen.run(6, makeGen({
         stepIdxs: [999], uncached: 2000, cached: 700, out: 200, ttftSec: 1, streamSec: 1,
@@ -524,26 +527,79 @@ test('swarm preserves mixed and late worker references, deep descendants, and ol
   }
 });
 
+test('cache activity prefers the end of the call and waits for observed usage after compaction', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-cache-timing-'));
+  const path = join(dir, 'main.db');
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,metadata BLOB);
+      CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+    `);
+    const step = db.prepare('INSERT INTO steps VALUES (?,?,?,?)');
+    const gen = db.prepare('INSERT INTO gen_metadata VALUES (?,?)');
+    const meta = (start, end) => Buffer.concat([fieldBytes(1, tsPb(start)), ...(end ? [fieldBytes(8, tsPb(end))] : [])]);
+    const usage = (stepIdxs, cached, ttftSec = 20, streamSec = 80) => makeGen({
+      stepIdxs, uncached: 5000, cached, out: 200, ttftSec, streamSec,
+      model: 'Gemini 4 Neon (High)', modelId: 'gemini-4-neon',
+    });
+    const read = () => buildConversationTelemetry(path);
+    step.run(0, 14, 3, meta(1000));
+    step.run(1, 15, 3, meta(1000, 1100));
+    step.run(2, 15, 3, meta(1001, 1120));
+    gen.run(0, usage([1, 2], 5000));
+    assert.equal(read().cacheActivity.atMs, 1120000);
+    assert.equal(cacheExpiryDisplay(read(), 1121000).text, '上次命中 · 闲置 0:01');
+
+    step.run(3, 23, 1, meta(1130, 1135));
+    assert.equal(read().cacheActivity.status, 'hit');
+    db.prepare('UPDATE steps SET status=5 WHERE idx=3').run();
+    const compacted = read();
+    assert.equal(compacted.cacheActivity.status, 'compacted');
+    assert.equal(compacted.cacheActivity.compactedAfterHit, true);
+    assert.equal(cacheExpiryDisplay(compacted, 1136000).text, '压缩后待验证');
+    assert.equal(cacheExpiryDisplay(compacted, 1136000).ticking, false);
+
+    step.run(4, 15, 3, meta(1140));
+    gen.run(1, usage([4], 0));
+    const miss = read();
+    assert.equal(miss.cacheActivity.status, 'miss');
+    assert.equal(miss.cacheActivity.lastHitAtMs, 1120000);
+    assert.equal(miss.cacheActivity.atMs, 1240000);
+    assert.equal(cacheExpiryDisplay(miss, 1241000).text, '上次未命中 · 闲置 0:01');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
 test('cache time uses recorded reads and explicit reference windows', () => {
   const atMs = 100000;
   const model = { model: 'Gemini 4 Hydrogen (XHigh)', modelId: 'gemini-4-hydrogen-tiered-xhigh' };
-  const payload = { session: model, cacheActivity: { ...model, atMs, cachedTokens: 4096 } };
-  assert.equal(cacheExpiryDisplay(payload, atMs + 1000).text, '距上次缓存命中 0:01');
+  const payload = { session: model, cacheActivity: { ...model, status: 'hit', atMs, cachedTokens: 4096 } };
+  assert.equal(cacheExpiryDisplay(payload, atMs + 1000).text, '上次命中 · 闲置 0:01');
   assert.equal(cacheExpiryDisplay(payload, atMs + 300000).windowEnded, false);
+  assert.equal(cacheExpiryDisplay(payload, atMs + 300000).level, 'warm');
+  assert.equal(cacheExpiryDisplay(payload, atMs + 301000).level, 'cooling');
+  assert.equal(cacheExpiryDisplay(payload, atMs + 601000).level, 'cold');
   assert.equal(cacheExpiryDisplay({ ...payload, prefs: { cacheExpiryMode: 'off' } }, atMs), null);
-  assert.equal(cacheExpiryDisplay({ ...payload, session: { modelId: 'claude-sonnet-4-6' } }, atMs).text, '暂无缓存命中记录');
+  assert.equal(cacheExpiryDisplay({ ...payload, session: { modelId: 'claude-sonnet-4-6' } }, atMs).text, '暂无缓存用量记录');
   assert.equal(cacheExpiryDisplay({
     ...payload, cacheActivity: { ...model, atMs: null, cachedTokens: 4096 },
   }, atMs).text, '命中时间未知');
   for (const label of ['Gemini 4 Hydrogen', 'Claude Sonnet 4.6', 'GPT-5.6']) {
     const session = { model: label };
     const prefs = { language: 'en' };
-    assert.equal(cacheExpiryDisplay({
-      session, prefs, cacheActivity: { ...session, atMs, promptTokens: 10000, cachedTokens: 0 },
-    }, atMs).text, 'No recorded cache hit');
-    assert.equal(cacheExpiryDisplay({
+    const miss = cacheExpiryDisplay({
+      session, prefs, cacheActivity: { ...session, status: 'miss', atMs, uncachedTokens: 10000, cachedTokens: 0 },
+    }, atMs);
+    assert.equal(miss.text, 'No recorded cache hit · Idle 0:00');
+    assert.equal(miss.level, 'miss');
+    const hit = cacheExpiryDisplay({
       session, prefs, cacheActivity: { ...session, atMs, cachedTokens: 5000 },
-    }, atMs + 1861000).text, 'Since cache hit 31:01');
+    }, atMs + 1861000);
+    assert.equal(hit.text, 'Cache hit · Idle 31:01');
+    assert.equal(hit.level, label.startsWith('Gemini') ? 'cold' : 'cooling');
   }
   const manual = { ...payload, prefs: { cacheTtlPreset: '10m' } };
   assert.equal(cacheExpiryDisplay(manual, atMs + 1000).text, '缓存参考剩余 9:59');
@@ -553,7 +609,51 @@ test('cache time uses recorded reads and explicit reference windows', () => {
   assert.equal(pastWindow.ticking, false);
   assert.equal(cacheExpiryDisplay({
     ...payload, prefs: { cacheTtlPreset: '10m', cacheExpiryMode: 'elapsed' },
-  }, atMs + 123000).text, '距上次缓存命中 2:03');
+  }, atMs + 123000).text, '上次命中 · 闲置 2:03');
+  const scriptReading = vm.runInNewContext(getMonitorDisplayScript() + '\ncacheExpiryDisplay(payload, now)', { payload, now: atMs + 301000 });
+  assert.equal(scriptReading.level, 'cooling');
+  assert.match(scriptReading.title, /Gemini 隐式缓存/);
+});
+
+test('cache heat prefers local bins, preserves manual windows, and works in the injected script', () => {
+  const atMs = 1000000;
+  const cacheProfile = {
+    totalSamples: 19,
+    buckets: [[4, 5], [0, 0], [1, 5], [2, 4], [5, 5], [0, 0], [0, 0], [0, 0]],
+    safeWindowSec: 60,
+  };
+  for (const model of ['Gemini 4 Neon', 'Claude Sonnet 4.6', 'GPT-5.6']) {
+    const payload = {
+      session: { model },
+      cacheActivity: { model, atMs, status: 'hit', cachedTokens: 6000 },
+      cacheProfile,
+    };
+    const read = (elapsed, prefs = {}) => cacheExpiryDisplay({ ...payload, prefs }, atMs + elapsed * 1000);
+    const sparse = read(120);
+    assert.equal(sparse.level, 'cooling');
+    assert.match(sparse.title, /当前间隔样本不足/);
+    assert.match(sparse.title, /60|1 分钟/);
+    assert.equal(read(240).level, 'cold');
+    assert.equal(read(480).level, 'cooling');
+    const warm = read(900, { cacheExpiryMode: 'elapsed' });
+    assert.equal(warm.level, 'warm');
+    assert.equal(warm.text, '上次命中 · 闲置 15:00');
+    assert.match(warm.title, /本机实测.*3–5m 20% \(1\/5\).*10–20m 100% \(5\/5\)/);
+    assert.equal(read(900, { cacheExpiryMode: 'off' }), null);
+    for (const [preset, seconds] of [['5m', 300], ['10m', 600], ['30m', 1800], ['1h', 3600]]) {
+      assert.equal(read(seconds - 1, { cacheTtlPreset: preset }).text, '缓存参考剩余 0:01');
+      assert.equal(read(seconds, { cacheTtlPreset: preset }).windowEnded, true);
+      const elapsed = read(seconds, { cacheTtlPreset: preset, cacheExpiryMode: 'elapsed' });
+      assert.equal(elapsed.level, 'cold');
+      assert.equal(elapsed.windowEnded, false);
+      assert.equal(elapsed.ticking, true);
+    }
+    const rendered = vm.runInNewContext(getMonitorDisplayScript() + '\ncacheExpiryDisplay(payload, now)', {
+      payload: { ...payload, prefs: { language: 'en' } }, now: atMs + 900000,
+    });
+    assert.equal(rendered.level, 'warm');
+    assert.match(rendered.title, /Local prefix reuse/);
+  }
 });
 
 test('quotas match explicit pool members', () => {
@@ -680,6 +780,40 @@ test('createTelemetryController isolates multi-window and empty home tabs from s
     assert.equal(sidebarDefault.session.model, 'ModelA');
     const sidebarExplicit = await controller(convB, false);
     assert.equal(sidebarExplicit.session.model, 'ModelB');
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('telemetry revisions include only the current model cache profile', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-cache-profile-'));
+  try {
+    writeFileSync(join(dir, 'focused.db'), '');
+    const snapshot = { ...EMPTY_DATA, session: { ...EMPTY_DATA.session, model: 'Gemini 4 Neon (High)', modelId: 'gemini-4-neon-tiered-high' } };
+    const quota = { quotaGroups: [], cloudPaygo: false };
+    let profiles = null;
+    let prefs = {};
+    const telemetry = createTelemetryController({
+      convDir: dir,
+      readSnapshot: () => snapshot,
+      getQuota: async () => quota,
+      readSettings: () => prefs,
+      getCacheSurvival: () => profiles,
+    });
+    const original = await telemetry('focused');
+    assert.equal(original.cacheProfile, null);
+    profiles = { 'claude sonnet 4 6': { totalSamples: 18 } };
+    assert.equal((await telemetry('focused')).revision, original.revision);
+    const profile = { totalSamples: 15, buckets: [[12, 15]], safeWindowSec: 60 };
+    profiles['gemini 4 neon'] = profile;
+    const loaded = await telemetry('focused');
+    assert.deepEqual(loaded.cacheProfile, profile);
+    assert.equal(Object.hasOwn(loaded, 'cacheSurvivalByModel'), false);
+    assert.notEqual(loaded.revision, original.revision);
+    profiles = { 'gemini 4 neon': structuredClone(profile), other: { totalSamples: 100 } };
+    assert.equal((await telemetry('focused')).revision, loaded.revision);
+    prefs = { cacheTtlPreset: '5m' };
+    assert.equal((await telemetry('focused')).cacheProfile, null);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
@@ -1250,18 +1384,19 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   ctx.__agyMonitorDeck.apply(monitoring, ctx.location.pathname, 123456);
   const clock = footerHost.shadowRoot.querySelector('[data-v="cache-clock"]');
   const quota = footerHost.shadowRoot.querySelector('[data-k="quota"]');
-  assert.equal(clock.textContent, '距上次缓存命中 0:00');
+  assert.equal(clock.textContent, '上次命中 · 闲置 0:00');
+  assert.equal(clock.dataset.cacheLevel, 'warm');
   assert.equal(quota.hidden, false);
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '5h 50% · 周 95%');
   now += 1000;
   footerTick();
-  assert.equal(clock.textContent, '距上次缓存命中 0:01');
+  assert.equal(clock.textContent, '上次命中 · 闲置 0:01');
   ctx.__agyMonitorDeck.apply({
     ...monitoring, session: { ...sampleData.session, model: 'Gemini 4 Neon', modelId: 'gemini-4-neon' },
   }, ctx.location.pathname, 123456);
   assert.equal(quota.hidden, false);
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '配额 —');
-  assert.equal(clock.textContent, '暂无缓存命中记录');
+  assert.equal(clock.textContent, '暂无缓存用量记录');
   ctx.__agyMonitorDeck.apply({
     ...monitoring, prefs: { ...monitoring.prefs, showQuotaInFooter: false, cacheExpiryMode: 'off' },
   }, ctx.location.pathname, 123456);
@@ -1304,6 +1439,86 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   ctx.__agyMonitorDeck.dispose();
   assert.equal(byId('agy-monitor-layout-style'), null);
   assert.equal(outer.hasAttribute('data-agy-pad'), false);
+});
+
+test('historical cache sampling buckets idle gaps and warms the selected model data off thread', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-cache-history-'));
+  const nowMs = new Date(2026, 10, 30, 9).getTime();
+  const baseSec = nowMs / 1000;
+  const cacheFile = join(dir, 'usage.json');
+  const workerCacheFile = join(dir, 'worker-usage.json');
+  const worker = createAsyncUsageStatsCollector({ convDir: dir, cacheFile: workerCacheFile });
+  let fileCount = 0;
+  function pair(gap, cached, { previousContext = 6000, currentContext = 7000, otherEffort = false,
+    missingTime = false, hasCompaction = false, estimateEnd = false } = {}) {
+    const db = new DatabaseSync(join(dir, 'pair-' + fileCount++ + '.db'));
+    try {
+      db.exec(`
+        CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,metadata BLOB);
+        CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+      `);
+      const step = db.prepare('INSERT INTO steps VALUES (?,?,?,?)');
+      const gen = db.prepare('INSERT INTO gen_metadata VALUES (?,?)');
+      const end = baseSec + 100;
+      const meta = (start, end) => Buffer.concat([fieldBytes(1, tsPb(start)), ...(end ? [fieldBytes(8, tsPb(end))] : [])]);
+      step.run(0, 15, 3, meta(baseSec, estimateEnd ? null : end));
+      if (hasCompaction) step.run(1, 23, 5, meta(end + 1, end + 3));
+      step.run(2, 15, 3, missingTime ? null : meta(end + gap, end + gap + 10));
+      const common = { modelId: 'gemini-4-neon-tiered-high', out: 50, ttftSec: 20, streamSec: 80 };
+      gen.run(0, makeGen({ ...common, stepIdxs: [0], model: 'Gemini 4 Neon (High)', uncached: previousContext, cached: 0 }));
+      gen.run(1, makeGen({
+        ...common, stepIdxs: [2], model: otherEffort ? 'Gemini 4 Neon (XHigh)' : 'Gemini 4 Neon (High)',
+        uncached: currentContext - cached, cached,
+      }));
+    } finally { db.close(); }
+  }
+  try {
+    for (const cached of [4000, 4000, 3000, 4000, 100]) pair(30, cached, { estimateEnd: cached === 3000 });
+    for (let i = 0; i < 3; i++) pair(120, 4000);
+    for (const cached of [4000, 4000, 4000, 4000, 2999]) pair(240, cached);
+    for (const cached of [3500, 6000, 100, 0]) pair(480, cached);
+    for (const cached of [0, 100, 200]) pair(1200, cached);
+    pair(5000, 4000);
+    pair(30, 4000, { hasCompaction: true });
+    pair(30, 4000, { previousContext: 3000 });
+    pair(30, 4000, { missingTime: true });
+    pair(30, 4000, { otherEffort: true });
+    pair(30, 100, { currentContext: 2000 });
+    pair(-1, 4000);
+    pair(86401, 4000);
+
+    const stats = createUsageStatsCollector({ convDir: dir, cacheFile }).readStats({ nowMs });
+    const name = 'gemini 4 neon';
+    const expected = {
+      totalSamples: 21,
+      buckets: [[4, 5], [3, 3], [4, 5], [2, 4], [0, 3], [0, 0], [0, 0], [1, 1]],
+      safeWindowSec: 300,
+    };
+    assert.equal(stats.version, 4);
+    assert.deepEqual(stats.cacheSurvivalByModel[name], expected);
+
+    const old = JSON.parse(readFileSync(cacheFile, 'utf8'));
+    old.version = 3;
+    for (const entry of Object.values(old.files)) delete entry.cacheBuckets;
+    old.files['deleted.db'] = { ...old.files['pair-0.db'], archived: true };
+    writeFileSync(cacheFile, JSON.stringify(old));
+    const migrated = createUsageStatsCollector({ convDir: dir, cacheFile }).readStats({ nowMs });
+    assert.equal(migrated.days[stats.todayYmd].total, stats.days[stats.todayYmd].total + 13100);
+    assert.deepEqual(migrated.cacheSurvivalByModel[name], expected);
+    assert.equal(JSON.parse(readFileSync(cacheFile, 'utf8')).version, 4);
+
+    assert.equal(worker.peekCacheSurvival(), null);
+    assert.equal(existsSync(workerCacheFile), false);
+    let peeked = null;
+    for (let i = 0; i < 160 && !peeked; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      peeked = worker.peekCacheSurvival();
+    }
+    assert.deepEqual(peeked?.[name], expected);
+  } finally {
+    await worker.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 test('usage worker refreshes after its first snapshot and reuses unchanged history', async () => {

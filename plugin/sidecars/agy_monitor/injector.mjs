@@ -780,6 +780,7 @@ function installRuntime(ownerTs, codeHash) {
         if (cacheClock.title !== reading.title) cacheClock.title = reading.title;
         const windowEnded = String(Boolean(reading.windowEnded));
         if (cacheClock.dataset.windowEnded !== windowEnded) cacheClock.dataset.windowEnded = windowEnded;
+        if (cacheClock.dataset.cacheLevel !== reading.level) cacheClock.dataset.cacheLevel = reading.level;
       }
     }
     if (document.hidden) {
@@ -869,7 +870,11 @@ function installRuntime(ownerTs, codeHash) {
         .agm-pill [data-v="ring"] { display: inline-flex; align-items: center; justify-content: center; line-height: 0; flex-shrink: 0; }
         .agm-pill[hidden], [data-v="cache-clock"][hidden] { display: none; }
         [data-v="cache-clock"]::before { content: '·'; margin-right: 5px; }
-        [data-v="cache-clock"][data-window-ended="true"] { color: light-dark(#92400e, #fbbf24); }
+        [data-v="cache-clock"][data-cache-level="warm"] { color: light-dark(#356449, #92baa1); }
+        [data-v="cache-clock"][data-cache-level="cooling"] { color: light-dark(#7b5f31, #c9af7e); }
+        [data-v="cache-clock"][data-cache-level="cold"],
+        [data-v="cache-clock"][data-window-ended="true"] { color: light-dark(#885339, #d0a38e); }
+        [data-v="cache-clock"][data-cache-level="miss"] { color: light-dark(#824b49, #d5a09d); }
       `;
       const strip = document.createElement('div');
       strip.className = 'agm-strip';
