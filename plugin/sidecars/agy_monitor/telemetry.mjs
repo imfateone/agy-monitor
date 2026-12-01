@@ -10,6 +10,7 @@ const SUBAGENT_TOOLS = new Set(['invoke_subagent', 'swarm', 'run_workflow']);
 const STEP_META_FIELDS = new Set([1, 4, 7, 8, 26]);
 const SAFE_ID_RE = /^[0-9a-zA-Z_-]+$/;
 const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const UUID_RE = new RegExp(`^${UUID_GLOBAL_RE.source}$`, 'i');
 
 const CATEGORY_STYLES = {
   0: { key: 'unspecified', zh: '其他', en: 'Unspecified', color: '#94a3b8' },
@@ -45,6 +46,7 @@ export function stampDb(path) {
 export function createSnapshotCache(reader) {
   const cache = new Map();
   const children = new Map();
+  const trajectoryIds = new Map();
   function readChild(path, stamp) {
     const hit = children.get(path);
     const value = hit?.stamp === stamp ? hit.value : readDbSnapshot(path);
@@ -52,6 +54,16 @@ export function createSnapshotCache(reader) {
     children.set(path, { stamp, value });
     if (children.size > 32) children.delete(children.keys().next().value);
     return value;
+  }
+  function readAliases(path, stamp) {
+    const child = children.get(path);
+    if (child?.stamp === stamp) return child.value.selfIds;
+    const hit = trajectoryIds.get(path);
+    const ids = hit?.stamp === stamp ? hit.ids : readTrajectoryAliases(path);
+    trajectoryIds.delete(path);
+    trajectoryIds.set(path, { stamp, ids });
+    if (trajectoryIds.size > 512) trajectoryIds.delete(trajectoryIds.keys().next().value);
+    return ids;
   }
   return {
     read(path) {
@@ -61,17 +73,17 @@ export function createSnapshotCache(reader) {
         return null;
       }
       const hit = cache.get(path);
-      if (hit?.primary === primary && hit.deps.every(([dep, stamp]) => stampDb(dep) === stamp)) {
+      if (hit?.primary === primary && hit.deps.every(([dep, { readStamp, stamp }]) => readStamp(dep) === stamp)) {
         return hit.value;
       }
       const deps = new Map();
-      const trackDep = (depPath) => {
+      const trackDep = (depPath, readStamp = stampDb) => {
         if (!depPath || depPath === path) return undefined;
-        if (!deps.has(depPath)) deps.set(depPath, stampDb(depPath));
-        return deps.get(depPath);
+        if (!deps.has(depPath)) deps.set(depPath, { readStamp, stamp: readStamp(depPath) });
+        return deps.get(depPath).stamp;
       };
       try {
-        const value = reader(path, trackDep, readChild);
+        const value = reader(path, trackDep, readChild, readAliases);
         cache.delete(path);
         cache.set(path, { primary, deps: [...deps], value });
         if (cache.size > 12) cache.delete(cache.keys().next().value);
@@ -426,24 +438,51 @@ function textField(fields, key) {
   return Buffer.isBuffer(value) ? value.toString('utf8').trim() : '';
 }
 
+function readLegacyWorkerIds(value) {
+  if (!Buffer.isBuffer(value)) return [];
+  const ids = value.toString('utf8').trim().split(/[\s,]+/);
+  return ids.every(id => UUID_RE.test(id)) ? ids : [];
+}
+
 function extractInvokeSubagentRefs(payloadBuf, selfIds, launchedAtStep, toolName) {
   const blocks = parsePbMap(payloadBuf).get(140) || [];
   const refs = new Map();
+  const addRef = (id, role = '', type = '') => {
+    if (!SAFE_ID_RE.test(id) || selfIds.has(id)) return;
+    const prev = refs.get(id);
+    refs.set(id, { id, role: role || prev?.role || '', type: type || prev?.type || '', launchedAtStep, seenAtStep: launchedAtStep });
+  };
+
   for (const block of blocks) {
     if (!Buffer.isBuffer(block)) continue;
     const fields = parsePbMap(block);
     const responses = fields.get(2) || [];
     for (const v2 of responses) {
       for (const v3 of parsePbMap(v2).get(3) || []) {
-        for (const v9 of parsePbMap(v3).get(9) || []) {
+        const result = parsePbMap(v3);
+        for (const v9 of result.get(9) || []) {
           for (const v5 of parsePbMap(v9).get(5) || []) {
             const worker = parsePbMap(v5);
-            const id = textField(worker, 1);
-            if (!SAFE_ID_RE.test(id) || selfIds.has(id)) continue;
-            refs.set(id, { id, role: textField(worker, 2), type: textField(worker, 3), launchedAtStep, seenAtStep: launchedAtStep });
+            addRef(textField(worker, 1), textField(worker, 2), textField(worker, 3));
+          }
+        }
+        for (const swarm of result.get(10) || []) {
+          for (const record of parsePbMap(swarm).get(4) || []) {
+            const worker = parsePbMap(record);
+            addRef(textField(worker, 1), textField(worker, 2), 'swarm');
           }
         }
       }
+    }
+    if (toolName === 'swarm') {
+      // Legacy Swarm records may store a bare list alongside the structured result.
+      const legacy = [block, ...(fields.get(8) || []), ...responses];
+      for (const value of legacy) {
+        for (const id of readLegacyWorkerIds(value)) {
+          if (!refs.has(id)) addRef(id, '', 'swarm');
+        }
+      }
+      continue;
     }
     if (refs.size && toolName === 'invoke_subagent') continue;
     // Skip structured request arguments when a response is present. The old
@@ -795,12 +834,143 @@ export function isTransientSqliteLockError(err) {
     || hay.includes('database is busy');
 }
 
+function readTrajectoryAliases(path) {
+  let db;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    const ids = new Set();
+    for (const row of db.prepare('SELECT trajectory_id, cascade_id FROM trajectory_meta').iterate()) {
+      for (const id of [row.trajectory_id, row.cascade_id]) {
+        if (typeof id === 'string' && SAFE_ID_RE.test(id)) ids.add(id);
+      }
+    }
+    return ids;
+  } catch (err) {
+    if (isTransientSqliteLockError(err)) throw err;
+    return [];
+  } finally {
+    db?.close();
+  }
+}
+
+function indexConversationAliases(convDir, trackDep, readAliases) {
+  // A missing ID may appear in a new database or be added to an existing one.
+  trackDep?.(convDir, path => fileStamp(path)?.key ?? null);
+  const index = new Map();
+  for (const entry of readdirSync(convDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.db')) continue;
+    const path = join(convDir, entry.name);
+    const tracked = trackDep?.(path);
+    const stamp = tracked === undefined ? stampDb(path) : tracked;
+    if (!stamp) continue;
+    for (const id of readAliases(path, stamp)) {
+      if (!index.has(id)) index.set(id, path);
+      else if (index.get(id) !== path) index.set(id, null);
+    }
+  }
+  return index;
+}
+
+function collectSubagentGraph(dbPath, main, trackDep, readChild, readAliases) {
+  const convDir = dirname(dbPath);
+  const root = { snap: main, depth: 0, links: [], anchor: {} };
+  const nodes = [root];
+  const byPath = new Map([[dbPath, root]]);
+  const byIdentity = new Map([...main.selfIds].map(id => [id, root]));
+  const byReference = new Map();
+  let aliases;
+
+  function resolveReference(ref, depth) {
+    let path = join(convDir, `${ref.id}.db`);
+    let stamp = trackDep?.(path);
+    if (stamp === undefined) stamp = stampDb(path);
+    if (stamp === null) {
+      aliases ??= indexConversationAliases(convDir, trackDep, readAliases);
+      path = aliases.get(ref.id);
+      if (!path) return null;
+      stamp = trackDep?.(path);
+    }
+    if (byPath.has(path)) return byPath.get(path);
+
+    let snap;
+    try {
+      snap = readChild && stamp ? readChild(path, stamp) : readDbSnapshot(path);
+    } catch (err) {
+      if (isTransientSqliteLockError(err)) throw err;
+      return null;
+    }
+    for (const id of snap.selfIds) {
+      const duplicate = byIdentity.get(id);
+      if (duplicate) {
+        byPath.set(path, duplicate);
+        return duplicate;
+      }
+    }
+    const node = { snap, id: basename(path, '.db'), ref, depth, links: [] };
+    byPath.set(path, node);
+    for (const id of snap.selfIds) byIdentity.set(id, node);
+    nodes.push(node);
+    return node;
+  }
+
+  for (let i = 0; i < nodes.length; i++) {
+    const parent = nodes[i];
+    for (const ref of parent.snap.subagentRefs) {
+      if (!byReference.has(ref.id)) byReference.set(ref.id, resolveReference(ref, parent.depth + 1));
+      const target = byReference.get(ref.id);
+      if (target && target !== root && target !== parent) parent.links.push({ target, ref });
+    }
+  }
+  return nodes;
+}
+
 function getActivityTurn(timeline, atMs, launchTurn, fallbackTurn) {
   if (atMs) {
     const turn = timeline[findLastIndexLE(timeline, t => t._startedAtMs, atMs)];
     if (turn && (!launchTurn || turn.turnIndex >= launchTurn.turnIndex)) return turn;
   }
   return launchTurn || fallbackTurn;
+}
+
+function earlierKnownTurn(a, b) {
+  return !a || (b && b.turnIndex < a.turnIndex) ? b : a;
+}
+
+function resolveSubagentTurnAnchors(root, turns, timeline) {
+  const byStep = idx => turns[findLastIndexLE(turns, t => t.userStepIndex, idx)];
+  const pending = new Set([root]);
+  // A child can be found first through a later direct reference. Propagate the
+  // earliest admissible anchors through every path before assigning any usage.
+  for (const parent of pending) {
+    pending.delete(parent);
+    const parentLaunch = parent.anchor.launchTurn;
+    const parentFallback = parent.anchor.fallbackTurn;
+    for (const { target, ref } of parent.links) {
+      const hasLaunch = ref.launchedAtStep >= 0 && ref.seenAtStep >= ref.launchedAtStep;
+      let launchTurn;
+      let fallbackTurn;
+      if (parent === root) {
+        launchTurn = hasLaunch ? byStep(ref.launchedAtStep) : undefined;
+        fallbackTurn = byStep(ref.seenAtStep);
+      } else {
+        const launchAt = hasLaunch ? parent.snap.stepsByIndex.get(ref.launchedAtStep)?.createdAtMs : null;
+        const seenAt = parent.snap.stepsByIndex.get(ref.seenAtStep)?.createdAtMs;
+        launchTurn = launchAt ? getActivityTurn(timeline, launchAt, parentLaunch, parentFallback) : parentLaunch;
+        fallbackTurn = getActivityTurn(timeline, seenAt, parentLaunch, parentFallback);
+      }
+
+      const previous = target.anchor;
+      if (previous) {
+        // An undated launch leaves timed activity eligible for earlier rounds.
+        // The observed turn remains a fallback for records without timestamps.
+        launchTurn = previous.launchTurn && launchTurn ? earlierKnownTurn(previous.launchTurn, launchTurn) : undefined;
+        fallbackTurn = earlierKnownTurn(previous.fallbackTurn, fallbackTurn);
+        if (launchTurn === previous.launchTurn && fallbackTurn === previous.fallbackTurn) continue;
+      }
+      target.anchor = { launchTurn, fallbackTurn };
+      pending.add(target);
+    }
+  }
 }
 
 function addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, latestTurn) {
@@ -844,16 +1014,13 @@ function addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, lat
   }
 }
 
-export function buildConversationTelemetry(dbPath, trackDep, readChild) {
-  const convDir = dirname(dbPath);
+export function buildConversationTelemetry(dbPath, trackDep, readChild, readAliases = readTrajectoryAliases) {
   const main = readDbSnapshot(dbPath, { includeTurns: true });
-  const visited = new Set(main.selfIds);
-  const attempted = new Set();
-
   const turns = main.turns;
   const timeline = turns.filter(t => t._startedAtMs).sort((a, b) => a._startedAtMs - b._startedAtMs);
   const latestTurn = turns.at(-1);
-  const findTurnByStep = idx => turns[findLastIndexLE(turns, t => t.userStepIndex, idx)];
+  const nodes = collectSubagentGraph(dbPath, main, trackDep, readChild, readAliases);
+  resolveSubagentTurnAnchors(nodes[0], turns, timeline);
   const sessionModelMap = main.modelMap;
   const allToolIntervals = main.toolIntervals;
   const mainStepsCount = main.stepsCount;
@@ -870,30 +1037,7 @@ export function buildConversationTelemetry(dbPath, trackDep, readChild) {
   let anySubagentStreaming = false;
   const allSubagents = [];
 
-  const pending = main.subagentRefs.map(ref => ({
-    ref,
-    depth: 1,
-    launchTurn: findTurnByStep(ref.launchedAtStep),
-    fallbackTurn: findTurnByStep(ref.seenAtStep),
-  }));
-  for (let i = 0; i < pending.length; i++) {
-    const { ref, depth, launchTurn, fallbackTurn } = pending[i];
-    if (visited.has(ref.id) || attempted.has(ref.id)) continue;
-    attempted.add(ref.id);
-    const path = join(convDir, `${ref.id}.db`);
-    const stamp = trackDep?.(path);
-    if (stamp === null || (stamp === undefined && !existsSync(path))) continue;
-
-    let snap;
-    try {
-      snap = readChild && stamp ? readChild(path, stamp) : readDbSnapshot(path);
-    } catch (err) {
-      if (isTransientSqliteLockError(err)) throw err;
-      continue;
-    }
-    if (!snap.selfIds.isDisjointFrom(visited)) continue;
-    for (const id of snap.selfIds) visited.add(id);
-
+  for (const { id, snap, ref, depth, anchor: { launchTurn, fallbackTurn } } of nodes.slice(1)) {
     subagentStepsCount += snap.stepsCount;
     totalUncached += snap.uncached;
     totalCached += snap.cached;
@@ -910,7 +1054,7 @@ export function buildConversationTelemetry(dbPath, trackDep, readChild) {
 
     const modelBreakdown = finalizeModelBreakdown(snap.modelMap);
     const entry = {
-      id: ref.id,
+      id,
       role: ref.role || ref.type || 'subagent',
       type: ref.type || 'subagent',
       depth,
@@ -932,17 +1076,6 @@ export function buildConversationTelemetry(dbPath, trackDep, readChild) {
     };
     allSubagents.push(entry);
     addSubagentToTurns(snap, entry, timeline, launchTurn, fallbackTurn, latestTurn);
-
-    for (const childRef of snap.subagentRefs) {
-      const childLaunch = snap.stepsByIndex.get(childRef.launchedAtStep)?.createdAtMs;
-      const firstSeen = snap.stepsByIndex.get(childRef.seenAtStep)?.createdAtMs;
-      pending.push({
-        ref: childRef,
-        depth: depth + 1,
-        launchTurn: childLaunch ? getActivityTurn(timeline, childLaunch, launchTurn, fallbackTurn) : launchTurn,
-        fallbackTurn: getActivityTurn(timeline, firstSeen, launchTurn, fallbackTurn),
-      });
-    }
   }
 
   for (const t of turns) {

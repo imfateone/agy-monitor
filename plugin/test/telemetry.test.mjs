@@ -528,6 +528,120 @@ test('swarm preserves mixed and late worker references, deep descendants, and ol
   }
 });
 
+function createSwarmFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-swarm-regression-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const id = n => 'fedcbaab-4321-4321-8321-' + String(n).padStart(12, '0');
+  const invoke = n => fieldBytes(140, fieldBytes(2, fieldBytes(3, fieldBytes(9, fieldBytes(5, fieldBytes(1, id(n)))))));
+  const swarmResult = (n, name) => fieldBytes(10, fieldBytes(4, Buffer.concat([fieldBytes(1, id(n)), fieldBytes(2, name)])));
+  const spawn = n => fieldBytes(140, fieldBytes(2, fieldBytes(3, swarmResult(n, 'worker-' + n))));
+  const compact = n => fieldBytes(30, fieldBytes(20, fieldBytes(5, fieldBytes(1, id(n)))));
+
+  function addDb(n, rows, usage = [], trajectoryId = id(n)) {
+    const path = join(dir, id(n) + '.db');
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`
+        CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT);
+        CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+        CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+      `);
+      db.prepare('INSERT INTO trajectory_meta VALUES (?, ?)').run(trajectoryId, id(n));
+      const insertStep = db.prepare('INSERT INTO steps VALUES (?, ?, 3, ?, ?)');
+      for (const [idx, kind, time, payload = null] of rows) {
+        const isTool = typeof kind === 'string';
+        const metadata = Buffer.concat([
+          ...(time == null ? [] : [fieldBytes(1, tsPb(time))]),
+          ...(isTool ? [fieldBytes(4, fieldBytes(2, kind))] : []),
+        ]);
+        insertStep.run(idx, isTool ? 132 : kind, metadata, payload);
+      }
+      const insertGen = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+      for (const [idx, [step, uncached]] of usage.entries()) {
+        insertGen.run(idx, makeGen({ stepIdxs: [step], uncached, cached: 0, out: 0, ttftSec: 1, streamSec: 1, model: 'Model', modelId: 'model' }));
+      }
+    } finally { db.close(); }
+    return path;
+  }
+  return { addDb, id, invoke, spawn, swarmResult, compact };
+}
+
+test('shared Swarm references preserve earlier rounds and propagate them to untimed descendants', (t) => {
+  const { addDb, id, invoke, spawn, compact } = createSwarmFixture(t);
+  const root = addDb(1, [
+    [0, 14, 1000],
+    [1, 'swarm', 1001, spawn(2)],
+    [2, 23, 1007, compact(6)],
+    [3, 15, 1010],
+    [4, 14, 1020],
+    [5, 'invoke_subagent', 1021, invoke(4)],
+    [6, 'swarm', 1022, spawn(6)],
+    [7, 15, 1035],
+  ], [[3, 1000], [7, 100]]);
+  addDb(2, [[0, 15, 1002], [1, 'invoke_subagent', 1003, invoke(3)]], [[0, 100]]);
+  addDb(3, [[0, 15, 1003], [1, 'invoke_subagent', 1004, invoke(4)]], [[0, 75]]);
+  addDb(4, [[0, 15, 1005], [1, 'invoke_subagent', null, invoke(5)], [2, 15, 1030]], [[0, 400], [2, 50]]);
+  addDb(5, [[0, 15, null]], [[0, 60]]);
+  addDb(6, [[0, 15, 1006]], [[0, 25]]);
+
+  const data = buildConversationTelemetry(root);
+  assert.equal(data.session.subagentCount, 5);
+  assert.equal(data.tokens.subagentTotal, 710);
+  assert.deepEqual(data.turns.map(turn => turn.subagentTokens), [660, 50]);
+  assert.deepEqual(data.turns.map(turn => turn.total), [1660, 150]);
+  assert.equal(data.subagents.find(child => child.id === id(4)).turnIndex, 0);
+  assert.equal(data.turns[0].subagents.find(child => child.id === id(5)).totalTokens, 60);
+  assert.equal(data.turns[0].subagents.find(child => child.id === id(6)).totalTokens, 25);
+});
+
+test('Swarm counts structured workers and legacy ID lists without taking IDs from prose or paths', (t) => {
+  const { addDb, id, swarmResult } = createSwarmFixture(t);
+  const reply = Buffer.concat([
+    fieldBytes(1, 'See another conversation ' + id(4)),
+    fieldBytes(3, swarmResult(2, 'probe-worker')),
+    fieldBytes(7, 'file:///brain/' + id(5) + '/output.txt'),
+  ]);
+  const payload = fieldBytes(140, Buffer.concat([
+    fieldBytes(1, 'Request mentioning ' + id(4)),
+    fieldBytes(2, reply),
+    fieldBytes(8, id(3)),
+    fieldBytes(8, 'Unrelated: ' + id(5)),
+  ]));
+  const root = addDb(1, [[0, 14, 1000], [1, 'swarm', 1001, payload], [2, 15, 1010]]);
+  addDb(2, [[0, 15, 1002]], [[0, 100]]);
+  addDb(3, [[0, 15, 1003]], [[0, 200]]);
+  addDb(4, [[0, 15, 990]], [[0, 300]]);
+  addDb(5, [[0, 15, 990]], [[0, 400]]);
+
+  const data = buildConversationTelemetry(root);
+  assert.deepEqual(data.subagents.map(child => child.id), [id(2), id(3)]);
+  assert.equal(data.subagents[0].role, 'probe-worker');
+  assert.equal(data.tokens.subagentTotal, 300);
+  assert.equal(data.turns[0].subagentTokens, 300);
+});
+
+test('trajectory aliases resolve after metadata changes and require a unique database', (t) => {
+  const { addDb, id, spawn } = createSwarmFixture(t);
+  const root = addDb(1, [[0, 14, 1000], [1, 'swarm', 1001, spawn(99)], [2, 15, 1010]]);
+  const worker = addDb(2, [[0, 15, 1002]], [[0, 175]]);
+  const cache = createSnapshotCache(buildConversationTelemetry);
+  const initial = cache.read(root);
+  assert.equal(initial.tokens.subagentTotal, 0);
+
+  const db = new DatabaseSync(worker);
+  try { db.prepare('UPDATE trajectory_meta SET trajectory_id=?').run(id(99)); }
+  finally { db.close(); }
+  const resolved = cache.read(root);
+  assert.equal(resolved.tokens.subagentTotal, 175);
+  assert.deepEqual(resolved.subagents.map(child => child.id), [id(2)]);
+  assert.equal(cache.read(root), resolved);
+
+  addDb(3, [[0, 15, 1004]], [[0, 200]], id(99));
+  assert.equal(cache.read(root).tokens.subagentTotal, 0);
+  addDb(99, [[0, 15, 1005]], [[0, 225]]);
+  assert.equal(cache.read(root).tokens.subagentTotal, 225);
+});
+
 test('cache activity prefers the end of the call and waits for observed usage after compaction', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-monitor-cache-timing-'));
   const path = join(dir, 'main.db');
