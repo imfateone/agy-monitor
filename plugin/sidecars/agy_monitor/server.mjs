@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createCodexQuotaMonitor } from './codex_quota.mjs';
 import { ensureLoopbackNoProxy, installEpipeGuard } from './host_bridge.mjs';
 import { startMonitorInjector } from './injector.mjs';
 import { modelKey } from './monitor_display.mjs';
@@ -115,6 +116,7 @@ export function createTelemetryController({
   readSnapshot = (p) => snapshotCache.read(p),
   resolveLatest = (d) => resolveLatestConversationId(d),
   getQuota = createQuotaFetcher(),
+  getCodexQuota = () => null,
   readSettings = () => settingsStore.read(),
   getCacheSurvival = () => null,
 } = {}) {
@@ -154,6 +156,7 @@ export function createTelemetryController({
     const cacheAuto = (prefs.cacheTtlPreset ?? 'auto') === 'auto' && prefs.cacheExpiryMode !== 'off';
     const profiles = cacheModel && cacheAuto ? getCacheSurvival() : null;
     const cacheProfile = profiles && Object.hasOwn(profiles, cacheModel) ? profiles[cacheModel] : null;
+    const codexQuota = !exact && prefs.showCodexQuotaInSidebar !== false ? getCodexQuota() : null;
     const quota = await getQuota();
     const nextPrefsKey = JSON.stringify(prefs);
     if (nextPrefsKey !== prefsKey) {
@@ -162,16 +165,21 @@ export function createTelemetryController({
     }
     return {
       conversationId: targetId,
-      revision: [boot, versionOf(data), versionOf(quota), prefsVersion, JSON.stringify(cacheProfile)].join(':'),
+      revision: [boot, versionOf(data), versionOf(quota), versionOf(codexQuota), prefsVersion, JSON.stringify(cacheProfile)].join(':'),
       ...data,
       ...quota,
+      codexQuota,
       cacheProfile,
       prefs,
     };
   };
 }
 
-const getTelemetry = createTelemetryController({ getCacheSurvival: () => usageStatsCollector.peekCacheSurvival() });
+const codexQuotaMonitor = createCodexQuotaMonitor();
+const getTelemetry = createTelemetryController({
+  getCodexQuota: codexQuotaMonitor.peek,
+  getCacheSurvival: () => usageStatsCollector.peekCacheSurvival(),
+});
 
 const isMain = (() => {
   try {
@@ -217,7 +225,7 @@ if (isMain && (process.env.ANTIGRAVITY_LS_ADDRESS || process.env.ANTIGRAVITY_SID
     stopping = true;
     stopWatch();
     console.log('[agy-monitor] stopping:', reason);
-    try { await Promise.allSettled([injector.stop(), usageStatsCollector.close()]); }
+    try { await Promise.allSettled([injector.stop(), usageStatsCollector.close(), codexQuotaMonitor.close()]); }
     finally { process.exit(0); }
   };
   const stopWatch = startSelfReloadWatcher(dirname(fileURLToPath(import.meta.url)), () => void shutdown('files changed'));

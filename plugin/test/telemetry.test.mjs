@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createCodexQuotaMonitor, normalizeCodexRateLimits, requestCodexRateLimits } from '../sidecars/agy_monitor/codex_quota.mjs';
 import { fmtCompact, fmtDur, fmtExact, fmtPct, fmtTps, esc } from '../sidecars/agy_monitor/pb.mjs';
 import { buildConversationTelemetry, createSnapshotCache, mergeIntervalsSec, parseGenRow } from '../sidecars/agy_monitor/telemetry.mjs';
 import { normalizeSettings, createSettingsStore } from '../sidecars/agy_monitor/settings.mjs';
@@ -670,6 +671,128 @@ test('quotas match explicit pool members', () => {
   assert.deepEqual(buckets.map(({ label, pct }) => [label, pct]), [['5h', 0], ['周', 43]]);
 });
 
+test('Codex quota uses reported windows and projects remaining usage without account data', () => {
+  const resetsAt = 1_800_000_000;
+  const groups = normalizeCodexRateLimits({
+    accountId: 'fixture-account',
+    rateLimits: {
+      limitId: 'codex',
+      primary: { usedPercent: 42, windowDurationMins: 300, resetsAt },
+      secondary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt },
+    },
+    rateLimitsByLimitId: {
+      codex: {
+        primary: { usedPercent: 35.5, windowDurationMins: 300, resetsAt },
+        secondary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt },
+      },
+      specific: { limitName: 'Extra pool', primary: { usedPercent: 120, windowDurationMins: 120, resetsAt: 0 } },
+      unknown: { primary: { usedPercent: -5 }, secondary: { usedPercent: null, resetsAt } },
+      empty: { primary: { usedPercent: null, resetsAt } },
+    },
+  });
+  const resetTime = new Date(resetsAt * 1000).toISOString();
+  assert.deepEqual(groups, [
+    { displayName: 'Codex', buckets: [
+      { window: '5h', remainingFraction: 0.645, resetTime },
+      { window: 'weekly', remainingFraction: 0, resetTime },
+    ] },
+    { displayName: 'Extra pool', buckets: [{ window: '2h', remainingFraction: 0, resetTime: null }] },
+    { displayName: 'unknown', buckets: [{ window: 'primary', remainingFraction: 1, resetTime: null }] },
+  ]);
+  assert.deepEqual(normalizeCodexRateLimits({ rateLimits: {
+    primary: { usedPercent: 61, windowDurationMins: 1440 },
+  } }), [{ displayName: 'Codex', buckets: [{ window: 'daily', remainingFraction: 0.39, resetTime: null }] }]);
+  assert.deepEqual(normalizeCodexRateLimits(null), []);
+});
+
+test('Codex quota queries the App Server after initializing its stdio transport', async () => {
+  const fixture = `
+    const { createInterface } = require('node:readline');
+    let phase = 0;
+    const reply = (id, result) => console.log(JSON.stringify({ id, result }));
+    createInterface({ input: process.stdin }).on('line', line => {
+      const message = JSON.parse(line);
+      if (phase === 0 && message.method === 'initialize' && message.params.clientInfo.name === 'agy_monitor') {
+        phase = 1;
+        reply(message.id, {});
+      } else if (phase === 1 && message.method === 'initialized' && message.id === undefined) {
+        phase = 2;
+        console.log(JSON.stringify({ method: 'account/rateLimits/updated', params: {} }));
+      } else if (phase === 2 && message.method === 'account/rateLimits/read') {
+        phase = 3;
+        reply(message.id, { rateLimits: { limitId: 'codex' } });
+      } else {
+        process.exit(1);
+      }
+    });
+  `;
+  const result = await requestCodexRateLimits(process.execPath, ['-e', fixture], AbortSignal.timeout(5000));
+  assert.deepEqual(result, { rateLimits: { limitId: 'codex' } });
+});
+
+test('Codex quota refresh is nonblocking, coalesced and preserves the last known status briefly', async (t) => {
+  let now = 0;
+  let calls = 0;
+  let fail = false;
+  const rateLimits = { primary: { usedPercent: 10, windowDurationMins: 300 } };
+  const monitor = createCodexQuotaMonitor({ now: () => now, read: async () => {
+    calls++;
+    if (fail) throw new Error('temporarily unavailable');
+    return { rateLimits };
+  } });
+  t.after(monitor.close);
+
+  const loading = monitor.peek();
+  assert.deepEqual(loading, { status: 'loading', groups: [] });
+  assert.equal(monitor.peek(), loading);
+  assert.equal(calls, 0);
+  await new Promise(setImmediate);
+  const ready = monitor.peek();
+  assert.equal(ready.status, 'ready');
+  assert.equal(calls, 1);
+
+  now = 59_999;
+  assert.equal(monitor.peek(), ready);
+  await new Promise(setImmediate);
+  assert.equal(calls, 1);
+  now = 60_000;
+  assert.equal(monitor.peek(), ready);
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+  assert.equal(monitor.peek(), ready);
+
+  now = 120_000;
+  fail = true;
+  monitor.peek();
+  await new Promise(setImmediate);
+  const stale = monitor.peek();
+  assert.equal(stale.status, 'stale');
+  assert.deepEqual(stale.groups, ready.groups);
+
+  now = 360_000;
+  assert.deepEqual(monitor.peek(), { status: 'loading', groups: [] });
+  await new Promise(setImmediate);
+  assert.deepEqual(monitor.peek(), { status: 'unavailable', groups: [] });
+});
+
+test('Codex quota sidebar renders quota windows, escaped names and fetch status', () => {
+  const html = renderSidebarHtml();
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1].split('    function refreshOverviewClocks()')[0];
+  const render = vm.runInNewContext(script + '\n(data, language) => renderCodexQuotaCard(data, I18N[language], language === "en")');
+  const data = { codexQuota: { status: 'ready', groups: normalizeCodexRateLimits({ rateLimits: {
+    limitName: '<pool>',
+    primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: 1_800_000_000 },
+    secondary: { usedPercent: 100, windowDurationMins: 10_080 },
+  } }) } };
+  const rendered = render(data, 'zh-CN');
+  for (const text of ['Codex 额度', '剩余', '5h', '周', '80%', '0%', 'data-quota-reset="1800000000000"', '&lt;pool&gt;']) {
+    assert.ok(rendered.includes(text), text);
+  }
+  assert.match(render(data, 'en'), /Codex Limits.*Wk/);
+  assert.equal(render({ ...data, prefs: { showCodexQuotaInSidebar: false } }, 'zh-CN'), '');
+  assert.match(render({ codexQuota: { status: 'unavailable', groups: [] } }, 'zh-CN'), /暂时无法读取额度/);
+});
+
 test('parseGenRow accumulates failed retries while preserving final active context split', () => {
   const raw = makeGen({
     stepIdxs: [3],
@@ -819,6 +942,35 @@ test('telemetry revisions include only the current model cache profile', async (
   }
 });
 
+test('Codex quota only affects enabled sidebar telemetry and its revision', async () => {
+  const agyQuota = { quotaGroups: [], cloudPaygo: false };
+  let prefs = {};
+  let sidebarReads = 0;
+  let codexQuota = { status: 'loading', groups: [] };
+  const telemetry = createTelemetryController({
+    resolveLatest: () => '',
+    readSettings: () => prefs,
+    getQuota: async () => agyQuota,
+    getCodexQuota: () => { sidebarReads++; return codexQuota; },
+  });
+  const footer = await telemetry('', true);
+  assert.equal(footer.codexQuota, null);
+  assert.equal(sidebarReads, 0);
+
+  const loading = await telemetry('');
+  assert.equal(loading.codexQuota, codexQuota);
+  assert.equal((await telemetry('')).revision, loading.revision);
+  codexQuota = { status: 'ready', groups: [] };
+  const ready = await telemetry('');
+  assert.equal(ready.codexQuota, codexQuota);
+  assert.notEqual(ready.revision, loading.revision);
+  assert.equal((await telemetry('', true)).revision, footer.revision);
+
+  prefs = { showCodexQuotaInSidebar: false };
+  assert.equal((await telemetry('')).codexQuota, null);
+  assert.equal(sidebarReads, 3);
+});
+
 test('quota requests require a local language service with an explicit port and reject redirects', async (t) => {
   const originalEnv = process.env;
   process.env = { ...originalEnv, ANTIGRAVITY_CSRF_TOKEN: 'fixture-csrf' };
@@ -949,9 +1101,11 @@ test('settings store validates and persists patches', () => {
   try {
     const store = createSettingsStore(join(dir, 'settings.json'));
     assert.equal(store.read().language, 'zh-CN');
-    const updated = store.update({ language: 'en', enableTurnPills: false, bogus: 123 });
+    assert.equal(store.read().showCodexQuotaInSidebar, true);
+    const updated = store.update({ language: 'en', enableTurnPills: false, showCodexQuotaInSidebar: false, bogus: 123 });
     assert.equal(updated.language, 'en');
     assert.equal(updated.enableTurnPills, false);
+    assert.equal(updated.showCodexQuotaInSidebar, false);
     assert.equal('bogus' in updated, false);
     assert.equal(normalizeSettings({ language: 'fr' }).language, 'zh-CN');
   } finally {

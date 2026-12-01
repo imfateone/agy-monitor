@@ -248,12 +248,15 @@ export function renderSidebarHtml() {
         reqCountLabel: '调用次数', emptyModels: '当前会话暂无模型调用记录',
         tokTitle: 'Token 用量', cacheHit: '缓存命中', uncachedIn: '未缓存输入', cachedRead: '缓存读取', output: '输出',
         ctxTitle: '上下文已用', ctxEstNote: '总占用为服务端实测，分类拆解为客户端估算', quotaTitle: '模型配额', cdpOk: '页面胶囊已挂载', cdpOff: '未连上页面调试端口（仅侧栏可用）',
+        codexQuotaTitle: 'Codex 额度', codexRemaining: '剩余', codexLoading: '正在读取额度…',
+        codexUnavailable: '暂时无法读取额度', codexStale: '刷新失败，显示上次数据', primaryQuota: '主要额度', secondaryQuota: '次要额度',
         cdpHint: '如需底部监控栏和每轮用量胶囊，请在 Antigravity 的启动参数中加入 --remote-debugging-port=0，然后完全退出并重启。',
         matchedFooters: (n) => '本页已挂载回复条：' + n + ' 条',
         turnHeader: (i) => '第 ' + (i + 1) + ' 轮', turnSteps: '本轮步数', stepsUnit: (s) => s + ' 步', modelLabel: '提供方 / 模型', emptyTurns: '当前会话暂无已完成轮次',
         optFooter: '底部监控栏', optFooterDesc: '在聊天框下方显示会话、Token 与上下文用量',
         optTurn: '每轮结束底部用量胶囊', optTurnDesc: '在每条 AI 回复操作栏旁显示 用量 XXX tok',
         optQuota: '在侧栏显示模型配额', optCost: '在用量统计显示等效 API 费用估算', optCostDesc: '按公开参考单价折算花费及缓存节省金额（仅供参考）', optLang: '显示语言',
+        optCodexQuota: '在侧栏显示 Codex 额度',
         optFooterQuota: '在底部显示当前模型配额', quotaActive: '当前模型', quotaUnavailable: '宿主未上报当前模型的额度',
         optCacheMode: '缓存时间显示', optCacheTtl: '缓存参考窗口', cacheRemaining: '参考剩余时间', cacheElapsed: '闲置时间', cacheOff: '关闭', cacheAuto: '自动（闲置与状态）',
         cacheToggle: '点击切换参考剩余时间与闲置时间',
@@ -286,12 +289,15 @@ export function renderSidebarHtml() {
         reqCountLabel: 'Requests', emptyModels: 'No model usage yet',
         tokTitle: 'Token Usage', cacheHit: 'Cache hit', uncachedIn: 'Uncached input', cachedRead: 'Cache read', output: 'Output',
         ctxTitle: 'Context used', ctxEstNote: 'Total is server-reported; breakdown is client-estimated', quotaTitle: 'Model Quotas', cdpOk: 'In-page pills active', cdpOff: 'Debugging port unavailable (sidebar only)',
+        codexQuotaTitle: 'Codex Limits', codexRemaining: 'Remaining', codexLoading: 'Reading limits…',
+        codexUnavailable: 'Limits unavailable', codexStale: 'Refresh failed. Showing last known limits.', primaryQuota: 'Primary limit', secondaryQuota: 'Secondary limit',
         cdpHint: 'To enable the footer monitor and per-turn pills, add --remote-debugging-port=0 to your Antigravity launch arguments and restart the app completely.',
         matchedFooters: (n) => 'Matched turn footers: ' + n,
         turnHeader: (i) => 'Turn #' + (i + 1), turnSteps: 'Steps', stepsUnit: (s) => s + ' steps', modelLabel: 'Provider / Model', emptyTurns: 'No completed turns yet',
         optFooter: 'Composer footer monitor', optFooterDesc: 'Show session, token and context usage below the composer',
         optTurn: 'Per-turn completion pill', optTurnDesc: 'Show token pill beside each assistant reply footer',
         optQuota: 'Show model quotas in sidebar', optCost: 'Show equivalent API cost in Usage', optCostDesc: 'Estimate reference USD cost and cache savings', optLang: 'Language',
+        optCodexQuota: 'Show Codex limits in sidebar',
         optFooterQuota: 'Show current model quota in footer', quotaActive: 'Current model', quotaUnavailable: 'No quota was reported for the current model',
         optCacheMode: 'Cache time display', optCacheTtl: 'Cache reference window', cacheRemaining: 'Reference time left', cacheElapsed: 'Idle time', cacheOff: 'Off', cacheAuto: 'Auto (idle time and status)',
         cacheToggle: 'Switch between reference time left and idle time',
@@ -406,18 +412,22 @@ export function renderSidebarHtml() {
       }).join('') + '</div>';
     }
 
+    function renderQuotaWindows(buckets, isEn) {
+      return parseQuotaBuckets(buckets, isEn).map(bucket => {
+        const tone = bucket.pct <= 15 ? ' danger' : (bucket.pct <= 35 ? ' warn' : '');
+        const reset = Number.isFinite(bucket.resetAtMs)
+          ? '<span class="q-lbl" data-quota-reset="' + bucket.resetAtMs + '">' + esc(quotaResetDisplay(bucket.resetAtMs, isEn)) + '</span>'
+          : '';
+        return '<div class="row"><span class="row-k">' + esc(bucket.label) + ' ' + reset + '</span><span class="q-pct' + tone + '">' + bucket.pct + '%</span></div>'
+          + '<div class="quota-meter"><span class="' + tone.trim() + '" style="width:' + bucket.pct + '%"></span></div>';
+      }).join('');
+    }
+
     function renderQuotaCard(d, L, isEn) {
       if (d.prefs?.showQuotaInSidebar === false || d.cloudPaygo || !d.quotaGroups?.length) return '';
       const current = matchQuotaGroup(d.quotaGroups, d.session);
       const groups = d.quotaGroups.map(group => {
-        const windows = parseQuotaBuckets(group.buckets, isEn).map(bucket => {
-          const tone = bucket.pct <= 15 ? ' danger' : (bucket.pct <= 35 ? ' warn' : '');
-          const reset = Number.isFinite(bucket.resetAtMs)
-            ? '<span class="q-lbl" data-quota-reset="' + bucket.resetAtMs + '">' + esc(quotaResetDisplay(bucket.resetAtMs, isEn)) + '</span>'
-            : '';
-          return '<div class="row"><span class="row-k">' + esc(bucket.label) + ' ' + reset + '</span><span class="q-pct' + tone + '">' + bucket.pct + '%</span></div>'
-            + '<div class="quota-meter"><span class="' + tone.trim() + '" style="width:' + bucket.pct + '%"></span></div>';
-        }).join('');
+        const windows = renderQuotaWindows(group.buckets, isEn);
         const active = group === current;
         return '<div class="quota-group" data-active="' + active + '" title="' + esc(group.description) + '">'
           + '<div class="row"><span class="quota-name">' + esc(group.displayName || L.quotaTitle) + '</span>'
@@ -426,6 +436,25 @@ export function renderSidebarHtml() {
       const unavailable = !current && (d.session?.model || d.session?.modelId)
         ? '<div class="q-lbl" data-quota-unavailable>' + L.quotaUnavailable + '</div>' : '';
       return '<div class="card"><div class="card-head"><span class="card-title">' + SVG_CTX + '<span>' + L.quotaTitle + '</span></span></div><div class="rows">' + unavailable + groups + '</div></div>';
+    }
+
+    function renderCodexQuotaCard(d, L, isEn) {
+      const quota = d.codexQuota;
+      if (d.prefs?.showCodexQuotaInSidebar === false || !quota) return '';
+      const labels = { primary: L.primaryQuota, secondary: L.secondaryQuota };
+      const groups = quota.groups.map(group => {
+        const name = quota.groups.length > 1 || group.displayName !== 'Codex'
+          ? '<span class="quota-name">' + esc(group.displayName) + '</span>' : '';
+        const windows = renderQuotaWindows(group.buckets.map(bucket => Object.hasOwn(labels, bucket.window)
+          ? { ...bucket, displayName: labels[bucket.window] } : bucket), isEn);
+        return '<div class="quota-group">' + name + windows + '</div>';
+      }).join('');
+      const status = quota.status === 'loading' ? L.codexLoading
+        : quota.status === 'stale' ? L.codexStale
+        : quota.status === 'unavailable' ? L.codexUnavailable : '';
+      const remaining = groups ? '<span class="q-lbl">' + L.codexRemaining + '</span>' : '';
+      return '<div class="card" data-codex-quota><div class="card-head"><span class="card-title">' + SVG_CTX + '<span>' + L.codexQuotaTitle + '</span></span>' + remaining + '</div>'
+        + '<div class="rows">' + (status ? '<div class="q-lbl">' + status + '</div>' : '') + groups + '</div></div>';
     }
 
     function refreshOverviewClocks() {
@@ -480,7 +509,7 @@ export function renderSidebarHtml() {
       const segs = cats.map(item => '<span class="bar-seg" style="width:' + Math.max(0.5, (item.tokens / barDenom) * 100).toFixed(2) + '%;background:' + esc(item.color) + '"></span>').join('');
       const catRows = cats.map(item => '<div class="row"><span class="row-k"><span class="dot" style="background:' + esc(item.color) + '"></span><span>' + esc(isEn ? item.en : item.zh) + '</span></span><span class="row-v">~' + fmtCompact(item.tokens) + '</span></div>').join('');
 
-      const quotaHtml = renderQuotaCard(d, L, isEn);
+      const quotaHtml = renderQuotaCard(d, L, isEn) + renderCodexQuotaCard(d, L, isEn);
 
       const cdp = d.cdp || {};
       const cdpBadge = cdp.cdpState === 'ok'
@@ -626,6 +655,7 @@ export function renderSidebarHtml() {
           + '<div class="setting-row"><label for="opt-footer-quota">' + L.optFooterQuota + '</label><input id="opt-footer-quota" type="checkbox"' + (p.showQuotaInFooter !== false ? ' checked' : '') + ' /></div>'
           + '<div class="setting-row"><label for="opt-turn"><div>' + L.optTurn + '</div><div class="setting-desc">' + L.optTurnDesc + '</div></label><input id="opt-turn" type="checkbox"' + (p.enableTurnPills !== false ? ' checked' : '') + ' /></div>'
           + '<div class="setting-row"><label for="opt-quota">' + L.optQuota + '</label><input id="opt-quota" type="checkbox"' + (p.showQuotaInSidebar !== false ? ' checked' : '') + ' /></div>'
+          + '<div class="setting-row"><label for="opt-codex-quota">' + L.optCodexQuota + '</label><input id="opt-codex-quota" type="checkbox"' + (p.showCodexQuotaInSidebar !== false ? ' checked' : '') + ' /></div>'
           + '<div class="setting-row"><label for="opt-cache-mode">' + L.optCacheMode + '</label><select id="opt-cache-mode">'
           + options([['remaining', L.cacheRemaining], ['elapsed', L.cacheElapsed], ['off', L.cacheOff]], p.cacheExpiryMode || 'remaining') + '</select></div>'
           + '<div class="setting-row"><label for="opt-cache-ttl">' + L.optCacheTtl + '</label><select id="opt-cache-ttl">'
@@ -637,6 +667,7 @@ export function renderSidebarHtml() {
         document.getElementById('opt-footer-quota').addEventListener('change', e => saveSetting({ showQuotaInFooter: e.target.checked }));
         document.getElementById('opt-turn').addEventListener('change', e => saveSetting({ enableTurnPills: e.target.checked }));
         document.getElementById('opt-quota').addEventListener('change', e => saveSetting({ showQuotaInSidebar: e.target.checked }));
+        document.getElementById('opt-codex-quota').addEventListener('change', e => saveSetting({ showCodexQuotaInSidebar: e.target.checked }));
         document.getElementById('opt-cache-mode').addEventListener('change', e => saveSetting({ cacheExpiryMode: e.target.value }));
         document.getElementById('opt-cache-ttl').addEventListener('change', e => saveSetting({ cacheTtlPreset: e.target.value }));
         document.getElementById('opt-cost').addEventListener('change', e => saveSetting({ showCostEstimate: e.target.checked }));
