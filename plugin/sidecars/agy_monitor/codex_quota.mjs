@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -7,6 +7,13 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const REFRESH_MS = 60_000;
 const MAX_STALE_MS = 5 * REFRESH_MS;
+const CLIENT_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../../plugin.json', import.meta.url), 'utf8'))?.version || '1.1.0';
+  } catch {
+    return '1.1.0';
+  }
+})();
 let desktopCli = '';
 
 export function requestCodexRateLimits(command, args, signal) {
@@ -51,7 +58,7 @@ export function requestCodexRateLimits(command, args, signal) {
     child.once('spawn', () => send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'agy_monitor', title: 'AGY Monitor', version: '1.0.0' } },
+      params: { clientInfo: { name: 'agy_monitor', title: 'AGY Monitor', version: CLIENT_VERSION } },
     }));
   });
 }
