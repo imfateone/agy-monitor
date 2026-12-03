@@ -65,23 +65,32 @@ Antigravity 会话统计、分模型缓存命中分析、上下文占用拆解�
 - 已安装 **Node.js**（22.13+）及 **Git**
 
 ### 2. 克隆与安装
+
+**Windows（PowerShell）**：
 ```powershell
 git clone https://github.com/imfateone/agy-monitor.git
 cd agy-monitor
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-默认安装（`install.ps1` 适用于 Windows）会自动完成以下步骤：
-1. 将插件安装/更新到 `%USERPROFILE%\.gemini\config\plugins\agy-monitor`（若已有旧版，自动备份至 `./backups/`）；
-2. 运行 `node --test` 单元测试验证插件可用；
-3. 仅针对当前用户桌面、开始菜单、任务栏中**直接指向 `Antigravity.exe`** 的快捷方式，原地追加 `--remote-debugging-port=0` 以启用底部监控栏和每轮用量胶囊：
+**macOS / Linux（Bash）**：
+```bash
+git clone https://github.com/imfateone/agy-monitor.git
+cd agy-monitor
+bash ./install.sh
+```
+
+安装脚本会自动完成以下步骤：
+1. 将插件安装/更新到 `~/.gemini/config/plugins/agy-monitor`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\agy-monitor`；若已有旧版，自动备份至 `./backups/` 并按时间戳保留最近 5 份）；
+2. 同步过程中使用 `.update-in-progress` 锁文件避免运行中 Sidecar 读到半成品，完成后自动运行 `node --test` 单元测试验证插件可用；
+3. **Windows 默认安装**会仅针对当前用户桌面、开始菜单、任务栏中**直接指向 `Antigravity.exe`** 的快捷方式，原地追加 `--remote-debugging-port=0` 以启用底部监控栏和每轮用量胶囊：
    - 修改前自动备份原 `.lnk` 至 `./backups/`；
    - **完整保留原有代理等其他参数、已有有效调试端口、图标和工作目录等设置**；
    - 若原入口为自定义代理脚本/启动器（非 `Antigravity.exe`），**保持原样不修改**，并提示透传方法。
 
 > 安装完成后，请**完全退出并重新启动 Antigravity**，即可同时使用右侧 AGY监控 面板与底部/每轮用量胶囊。
 >
-> **macOS / Linux**：将 `./plugin` 复制到 `~/.gemini/config/plugins/agy-monitor`，运行 `node --test ~/.gemini/config/plugins/agy-monitor/test/telemetry.test.mjs` 验证后完全重启 Antigravity；如需底部监控栏和每轮用量胶囊，请在启动命令中传入 `--remote-debugging-port=0`。
+> **macOS / Linux 启用底部监控栏与每轮用量胶囊**：在启动 Antigravity 时附加 `--remote-debugging-port=0`（例如 macOS：`open -na "Antigravity" --args --remote-debugging-port=0`；Linux：在命令行或 `.desktop` 的 `Exec` 中追加 `--remote-debugging-port=0`）。`install.sh` 亦支持 `--target <dir>` 与 `--skip-tests` 参数。
 
 ### 3. 自定义启动入口与高级安装选项
 
@@ -104,8 +113,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 - **运行单元测试**：
   ```powershell
+  npm test
+  # 或直接运行：
   node --test .\plugin\test\telemetry.test.mjs
   ```
-- **实时插件目录（仅本地）**：`%USERPROFILE%\.gemini\config\plugins\agy-monitor`
-- **插件设置文件（仅本地）**：`%USERPROFILE%\.gemini\config\agy-monitor\settings.json`
-- **历史用量缓存文件（仅本地）**：`%USERPROFILE%\.gemini\config\agy-monitor\usage-stats-cache.json`
+- **实时插件目录（仅本地）**：`~/.gemini/config/plugins/agy-monitor`（Windows：`%USERPROFILE%\.gemini\config\plugins\agy-monitor`）
+- **插件设置文件（仅本地）**：`~/.gemini/config/agy-monitor/settings.json`
+- **历史用量缓存文件（仅本地）**：`~/.gemini/config/agy-monitor/usage-stats-cache.json`
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
