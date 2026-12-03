@@ -28,6 +28,41 @@ function Set-RemoteDebuggingPortArg {
     return "$argsText --remote-debugging-port=0".TrimStart()
 }
 
+function Remove-OldBackups {
+    param(
+        [string]$BackupsRoot,
+        [ValidateSet("Plugin", "Shortcut")]
+        [string]$Kind,
+        [int]$Keep = 5
+    )
+
+    if (-not $BackupsRoot -or -not (Test-Path -LiteralPath $BackupsRoot -PathType Container)) { return }
+
+    $items = Get-ChildItem -LiteralPath $BackupsRoot -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $sortKey = $null
+            if ($Kind -eq "Shortcut") {
+                if ($_.Name -match '^shortcuts-(\d{8}-\d{6})$') {
+                    $sortKey = "$($Matches[1])-000"
+                }
+            } else {
+                if ($_.Name -notmatch '^shortcuts-' -and $_.Name -match '(?:^|-)(\d{8}-\d{6})(?:-(\d+))?$') {
+                    $ms = if ($Matches[2]) { $Matches[2].PadLeft(3, '0') } else { '000' }
+                    $sortKey = "$($Matches[1])-$ms"
+                }
+            }
+            if ($sortKey) {
+                [PSCustomObject]@{ Dir = $_; SortKey = $sortKey }
+            }
+        } |
+        Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true }, @{ Expression = { $_.Dir.LastWriteTimeUtc }; Descending = $true } |
+        Select-Object -Skip $Keep
+
+    foreach ($item in @($items)) {
+        Remove-Item -LiteralPath $item.Dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Enable-AntigravityCdpShortcuts {
     param(
         [string[]]$UserSearchRoots,
@@ -99,11 +134,7 @@ function Enable-AntigravityCdpShortcuts {
 
     if ($shortcutBackupDir) {
         Write-Host "    已备份修改前的快捷方式至: $shortcutBackupDir" -ForegroundColor DarkGray
-        Get-ChildItem -Path $BackupsRoot -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^shortcuts-\d{8}-\d{6}$' } |
-            Sort-Object Name -Descending |
-            Select-Object -Skip 5 |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-OldBackups -BackupsRoot $BackupsRoot -Kind Shortcut -Keep 5
     }
 
     foreach ($custom in $customLaunchers) {
@@ -341,17 +372,21 @@ if (Test-Path $liveDir) {
         throw "备份原有插件失败，退出码: $LASTEXITCODE"
     }
     Write-Host "[2/$totalSteps] 已备份原有插件至: $backupDir" -ForegroundColor DarkGray
-    Get-ChildItem -Path $backupsRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
-        Sort-Object Name -Descending |
-        Select-Object -Skip 5 |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-OldBackups -BackupsRoot $backupsRoot -Kind Plugin -Keep 5
 }
 
 New-Item -ItemType Directory -Path $liveDir -Force | Out-Null
-robocopy $srcDir $liveDir /MIR /XD node_modules __pycache__ backups | Out-Null
-if ($LASTEXITCODE -ge 8) {
-    throw "同步插件文件失败，退出码: $LASTEXITCODE"
+$updateLock = Join-Path $liveDir ".update-in-progress"
+try {
+    Set-Content -LiteralPath $updateLock -Value $PID -Encoding Ascii -Force
+    robocopy $srcDir $liveDir /MIR /XD node_modules __pycache__ backups /XF .update-in-progress | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "同步插件文件失败，退出码: $LASTEXITCODE"
+    }
+} finally {
+    if (Test-Path -LiteralPath $updateLock) {
+        Remove-Item -LiteralPath $updateLock -Force -ErrorAction SilentlyContinue
+    }
 }
 Write-Host "[2/$totalSteps] 插件已安装/更新至: $liveDir" -ForegroundColor Green
 
