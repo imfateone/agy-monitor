@@ -1,14 +1,30 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+const WATCHED_EXT_RE = /\.(mjs|js|json|html|css)$/;
+const IGNORED_DIRS = new Set(['node_modules', 'backups', '__pycache__']);
+
+function collectWatchedFiles(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORED_DIRS.has(entry.name)) collectWatchedFiles(fullPath, out);
+    } else if (entry.isFile() && WATCHED_EXT_RE.test(entry.name)) {
+      out.push(fullPath);
+    }
+  }
+  return out;
+}
+
 export function startSelfReloadWatcher(directory, onChanged, { pollMs = 1000, settleMs = 1500 } = {}) {
   const pluginDir = resolve(directory, '../..');
   const snapshot = () => {
     try {
       if (existsSync(join(pluginDir, '.update-in-progress'))) return null;
-      const files = readdirSync(directory).filter(name => /\.(mjs|js|json|html|css)$/.test(name)).sort();
+      const files = collectWatchedFiles(directory).sort();
       return JSON.stringify([
-        ...files.map(name => join(directory, name)),
+        ...files,
         join(pluginDir, 'plugin.json'),
       ].map(file => {
         const stat = statSync(file);

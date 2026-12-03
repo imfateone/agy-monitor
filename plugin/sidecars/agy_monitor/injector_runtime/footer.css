@@ -1,0 +1,40 @@
+* { box-sizing: border-box; }
+.agm-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 auto;
+  font-family: "Source Han Sans CN", "思源黑体 CN", "Source Han Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", Arial, sans-serif;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, light-dark(#52525b, #a1a1aa));
+  user-select: none;
+}
+.agm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: default;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.agm-pill:hover {
+  background: var(--secondary, light-dark(rgba(0,0,0,0.06), rgba(255,255,255,0.10)));
+  color: var(--foreground, light-dark(#18181b, #f4f4f5));
+}
+.agm-pill svg { display: block; width: 13.5px; height: 13.5px; flex-shrink: 0; opacity: 0.85; }
+.agm-pill [data-v="ring"] { display: inline-flex; align-items: center; justify-content: center; line-height: 0; flex-shrink: 0; }
+.agm-pill[hidden], [data-v="cache-clock"][hidden] { display: none; }
+[data-v="cache-clock"]::before { content: '·'; margin-right: 5px; }
+[data-v="cache-clock"][data-cache-level="warm"] { color: light-dark(#356449, #92baa1); }
+[data-v="cache-clock"][data-cache-level="cooling"] { color: light-dark(#7b5f31, #c9af7e); }
+[data-v="cache-clock"][data-cache-level="cold"],
+[data-v="cache-clock"][data-window-ended="true"] { color: light-dark(#885339, #d0a38e); }
+[data-v="cache-clock"][data-cache-level="miss"] { color: light-dark(#824b49, #d5a09d); }

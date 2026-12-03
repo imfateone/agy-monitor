@@ -14,6 +14,7 @@ import { buildRuntimeBundle, matchTurnBarsToCompleted, parseRelativeAgeMs, start
 import { renderSidebarHtml } from '../sidecars/agy_monitor/ui.mjs';
 import { createTelemetryController, EMPTY_DATA } from '../sidecars/agy_monitor/server.mjs';
 import { ensureLoopbackNoProxy } from '../sidecars/agy_monitor/host_bridge.mjs';
+import { startSelfReloadWatcher } from '../sidecars/agy_monitor/reload.mjs';
 import { assignModelColors, createAsyncUsageStatsCollector, createUsageStatsCollector, estimateModelCost, formatLocalYmd } from '../sidecars/agy_monitor/usage_stats.mjs';
 
 function varint(n) {
@@ -891,7 +892,7 @@ test('Codex quota refresh is nonblocking, coalesced and preserves the last known
 
 test('Codex quota sidebar renders quota windows, escaped names and fetch status', () => {
   const html = renderSidebarHtml();
-  const script = html.match(/<script>([\s\S]*)<\/script>/)[1].split('    function refreshOverviewClocks()')[0];
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1].split(/\bfunction refreshOverviewClocks\(\)/)[0];
   const render = vm.runInNewContext(script + '\n(data, language) => renderCodexQuotaCard(data, I18N[language], language === "en")');
   const data = { codexQuota: { status: 'ready', groups: normalizeCodexRateLimits({ rateLimits: {
     limitName: '<pool>',
@@ -2035,5 +2036,33 @@ test('buildConversationTelemetry handles 200-turn 1200-step session accurately i
   } finally {
     try { db?.close(); } catch {}
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('startSelfReloadWatcher detects nested asset changes and respects update lock', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-reload-'));
+  const sidecarDir = join(root, 'sidecars', 'agy_monitor');
+  const nestedDir = join(sidecarDir, 'sidebar');
+  mkdirSync(nestedDir, { recursive: true });
+  writeFileSync(join(root, 'plugin.json'), '{"version":"1.1.0"}\n');
+  const cssFile = join(nestedDir, 'sidebar.css');
+  writeFileSync(cssFile, 'body { color: #111; }\n');
+
+  let changed = 0;
+  let stop;
+  try {
+    stop = startSelfReloadWatcher(sidecarDir, () => { changed += 1; }, { pollMs: 20, settleMs: 40 });
+    const lockFile = join(root, '.update-in-progress');
+    writeFileSync(lockFile, '1');
+    writeFileSync(cssFile, 'body { color: #222; background: #fff; }\n');
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(changed, 0);
+
+    rmSync(lockFile, { force: true });
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(changed, 1);
+  } finally {
+    stop?.();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
