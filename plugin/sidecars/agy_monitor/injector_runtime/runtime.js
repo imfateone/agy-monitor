@@ -303,18 +303,19 @@ function installRuntime(ownerTs, codeHash) {
 
     const isEn = d.prefs?.language === 'en';
     const showQuota = d.prefs?.showQuotaInFooter !== false && !d.cloudPaygo
-      && Boolean(d.quotaGroups?.length && (s.model || s.modelId));
+      && Boolean((d.quotaGroups?.length || d.quotaStatus === 'unavailable') && (s.model || s.modelId));
     quotaGroup = showQuota ? matchQuotaGroup(d.quotaGroups, s) : null;
     quotaBuckets = parseQuotaBuckets(quotaGroup?.buckets, isEn);
     const quotaPill = strip.querySelector('[data-k="quota"]');
     quotaPill.hidden = !showQuota;
     if (quotaPill.hidden && activeAnchor === quotaPill) closeCard();
     if (!quotaPill.hidden) {
-      quotaPill.title = quotaBuckets.length
+      quotaPill.title = quotaStatusText(d, isEn) || (quotaBuckets.length
         ? quotaGroup.displayName || ''
-        : isEn ? 'No quota was reported for this model.' : '宿主未上报当前模型的额度。';
+        : isEn ? 'No quota was reported for this model.' : '宿主未上报当前模型的额度。');
+      const stale = d.quotaStatus === 'stale' ? (isEn ? 'Stale · ' : '旧数据 · ') : '';
       const quotaText = quotaBuckets.length
-        ? quotaBuckets.map(bucket => `${bucket.label} ${bucket.pct}%`).join(' · ')
+        ? stale + quotaBuckets.map(bucket => `${bucket.label} ${bucket.pct}%`).join(' · ')
         : isEn ? 'Quota —' : '配额 —';
       const quotaEl = strip.querySelector('[data-v="quota"]');
       if (quotaEl.textContent !== quotaText) quotaEl.textContent = quotaText;
@@ -465,6 +466,20 @@ function installRuntime(ownerTs, codeHash) {
     }
   }
 
+  function clearOnNavigation() {
+    if (state.lastPath === location.pathname) return;
+    state.lastPath = location.pathname;
+    state.lastData = null;
+    state.matchedTurnFooters = 0;
+    state.footerMounted = false;
+    closeCard();
+    clearFooterClocks();
+    document.getElementById('agy-monitor-footer-host')?.remove();
+    document.getElementById('agy-monitor-popover-host')?.remove();
+    for (const el of document.querySelectorAll('[data-agy-turn-host]')) el.remove();
+    restoreOuterPad();
+  }
+
   let rafId = 0;
   let throttleTimer = 0;
   let lastRenderAt = 0;
@@ -473,6 +488,7 @@ function installRuntime(ownerTs, codeHash) {
     if (!state.lastData || rafId) return;
     rafId = requestAnimationFrame(() => {
       rafId = 0;
+      clearOnNavigation();
       if (!state.lastData) return;
       lastRenderAt = Date.now();
       renderFooterStrip(state.lastData);
@@ -486,6 +502,7 @@ function installRuntime(ownerTs, codeHash) {
     else throttleTimer = setTimeout(runRenderFrame, 120 - elapsed);
   };
   const domObs = new MutationObserver((mutations) => {
+    clearOnNavigation();
     if (!state.lastData) return;
     if (mutations.every(m => m.target?.closest?.('#agy-monitor-footer-host, #agy-monitor-popover-host, [data-agy-turn-host]'))) return;
     scheduleRender();
@@ -511,12 +528,15 @@ function installRuntime(ownerTs, codeHash) {
     };
   }
 
+  globalThis.addEventListener?.('popstate', clearOnNavigation);
+  globalThis.navigation?.addEventListener?.('currententrychange', clearOnNavigation);
   document.addEventListener('visibilitychange', updateFooterClocks);
   globalThis.__agyMonitorDeck = {
     owner: ownerTs,
     hash: codeHash,
     readState(expectedOwner, wantSample = false) {
       if (state.owner > expectedOwner) return 'superseded';
+      clearOnNavigation();
       return {
         owner: state.owner,
         hash: state.hash,
@@ -531,6 +551,10 @@ function installRuntime(ownerTs, codeHash) {
     },
     apply(data, path, expectedOwner) {
       if (state.owner > expectedOwner) return 'superseded';
+      clearOnNavigation();
+      if (path !== location.pathname) return false;
+      const pathId = path.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1] || '';
+      if (data?.conversationId && data.conversationId !== pathId) return false;
       state.lastData = data;
       state.lastPath = path;
       state.applyCalls = (state.applyCalls || 0) + 1;
@@ -541,6 +565,8 @@ function installRuntime(ownerTs, codeHash) {
     },
     dispose() {
       clearFooterClocks();
+      globalThis.removeEventListener?.('popstate', clearOnNavigation);
+      globalThis.navigation?.removeEventListener?.('currententrychange', clearOnNavigation);
       document.removeEventListener('visibilitychange', updateFooterClocks);
       domObs.disconnect();
       document.removeEventListener('scroll', scheduleRender, true);

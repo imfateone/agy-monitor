@@ -59,11 +59,13 @@ document.getElementById('view-turns').addEventListener('click', (e) => {
 for (const btn of document.querySelectorAll('.tab-btn')) {
   btn.addEventListener('click', () => {
     currentTab = btn.dataset.tab;
+    syncConversation(apiParams().convId);
+    refreshStatus();
     hideUsageTip();
     for (const b of document.querySelectorAll('.tab-btn')) b.setAttribute('aria-selected', String(b === btn));
     for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== 'view-' + currentTab;
     if (currentTab === 'usage') {
-      if (lastUsageData) renderUsage(false);
+      renderUsage(false);
       void refreshUsage();
     } else {
       if (lastData) render(lastData, true);
@@ -72,47 +74,108 @@ for (const btn of document.querySelectorAll('.tab-btn')) {
   });
 }
 
+let requestedConversation = null;
+let conversationEpoch = 0;
+let refreshQueued = false;
+let nextRead = 0;
+let latestPreferencesRead = 0;
+
+function acceptReadPreferences(prefs, revision, request) {
+  // Both endpoints return settings. A scan started before a newer telemetry
+  // read must not undo a change made in another window (and vice versa).
+  if (revision !== settingsRevision || revision % 2 || request <= latestPreferencesRead) return;
+  latestPreferencesRead = request;
+  acceptPreferences(prefs);
+}
+
+function syncConversation(convId) {
+  if (requestedConversation === convId) return false;
+  requestedConversation = convId;
+  conversationEpoch++;
+  lastConvId = '';
+  lastTelemetryKey = '';
+  lastData = null;
+  lastOverviewHtml = lastTurnsHtml = '';
+  turnSubTabs.clear();
+  telemetryOkAt = null;
+  telemetryFailed = quotaViewExpired = false;
+  document.getElementById('view-overview').innerHTML = '';
+  document.getElementById('view-turns').innerHTML = '';
+  if (telemetryInFlight) refreshQueued = true;
+  return true;
+}
+
 async function refreshUsage() {
   if (usageInFlight || document.hidden) return;
   usageInFlight = true;
+  const request = ++nextRead;
+  const revision = settingsRevision;
   try {
     const { token } = apiParams();
     const headers = token ? { 'X-Sidecar-Token': token } : {};
-    const res = await fetchWithTimeout('/api/usage-stats', { headers }, 15000);
-    if (!res.ok) return;
-    const d = await res.json();
-    if (!d.error) {
-      lastUsageData = d;
-      if (currentTab === 'usage') renderUsage(false);
+    const d = await fetchWithTimeout('/api/usage-stats', { headers }, 15000);
+    if (!d || d.error) throw new Error('Usage stats unavailable');
+    const { prefs, ...stats } = d;
+    // A late scan may supply valid totals but never restore pre-save preferences.
+    acceptReadPreferences(prefs, revision, request);
+    if (stats.usageStatus !== 'stale' || !lastUsageData || stats.generatedAtMs >= lastUsageData.generatedAtMs) {
+      lastUsageData = stats;
     }
-  } catch {}
-  finally {
+    usageFailed = stats.usageStatus === 'stale';
+    if (!usageFailed) usageOkAt = Date.now();
+    if (currentTab === 'usage') renderUsage(false);
+  } catch {
+    usageFailed = true;
+  } finally {
     usageInFlight = false;
+    refreshStatus();
   }
 }
 
 async function refresh(forceReq = false) {
-  if (telemetryInFlight) return;
-  if (!forceReq && (document.hidden || currentTab === 'usage' || currentTab === 'settings')) return;
+  if (!forceReq && document.hidden) return;
+  const { token, convId } = apiParams();
+  syncConversation(convId);
+  if (telemetryInFlight) {
+    if (forceReq) refreshQueued = true;
+    return;
+  }
+  if (!forceReq && (currentTab === 'usage' || (currentTab === 'settings' && lastData && !telemetryFailed))) return;
+  const request = ++nextRead;
+  const epoch = conversationEpoch;
+  const revision = settingsRevision;
   telemetryInFlight = true;
   try {
-    const { token, convId } = apiParams();
     const qs = new URLSearchParams();
     if (convId) qs.set('conversationId', convId);
     if (!forceReq && lastTelemetryKey) qs.set('since', lastTelemetryKey);
     const url = '/api/telemetry' + (qs.toString() ? '?' + qs.toString() : '');
     const headers = token ? { 'X-Sidecar-Token': token } : {};
-    const res = await fetchWithTimeout(url, { headers }, 5000);
-    if (!res.ok) return;
-    const d = await res.json();
-    if (!d.error && !d.unchanged) {
+    const d = await fetchWithTimeout(url, { headers }, 5000);
+    syncConversation(apiParams().convId);
+    if (epoch !== conversationEpoch || settingsRevision !== revision || revision % 2 !== 0) return;
+    if (!d || d.error || (d.unchanged && !lastData)
+        || (convId && (!d.unchanged || d.conversationId != null) && d.conversationId !== convId)) {
+      throw new Error('Telemetry unavailable for this conversation');
+    }
+    acceptReadPreferences(d.prefs, revision, request);
+    if (!d.unchanged) {
       const key = d.revision || '';
-      if (forceReq || !key || key !== lastTelemetryKey) render(d);
+      if (forceReq || telemetryFailed || !key || key !== lastTelemetryKey) render(d);
       lastTelemetryKey = key;
     }
-  } catch {}
-  finally {
+    telemetryOkAt = Date.now();
+    telemetryFailed = false;
+  } catch {
+    if (epoch === conversationEpoch) telemetryFailed = true;
+  } finally {
+    syncConversation(apiParams().convId);
     telemetryInFlight = false;
+    refreshStatus();
+    if (refreshQueued) {
+      refreshQueued = false;
+      if (!document.hidden) void refresh(true);
+    }
   }
 }
 
@@ -166,6 +229,8 @@ try {
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
+    syncConversation(apiParams().convId);
+    refreshStatus();
     if (currentTab === 'usage') void refreshUsage();
     else void refresh(true);
   }
@@ -174,6 +239,7 @@ document.addEventListener('visibilitychange', () => {
 refresh(true);
 setInterval(() => {
   if (document.hidden) return;
+  refreshStatus();
   refreshOverviewClocks();
   void refresh();
 }, 1000);

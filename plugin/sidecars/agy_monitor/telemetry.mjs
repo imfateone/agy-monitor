@@ -95,16 +95,23 @@ export function createSnapshotCache(reader) {
   };
 }
 
-function readUsageFields(fields, confirmedZero = false) {
-  const reported = confirmedZero || [2, 3, 5, 9, 10].some(k => fields.has(k));
-  const val = k => fields.get(k)?.[0] || 0;
-  const uncached = reported ? val(2) : 0;
-  const cached = reported ? val(5) : 0;
-  const totOut = val(3);
-  const think = val(9);
-  const reply = val(10);
-  const output = reported ? (totOut || (think + reply)) : 0;
-  return { reported, uncached, cached, output, think, reply };
+function readUsageFields(fields, fallback) {
+  const value = k => fields.get(k)?.[0] ?? fallback?.get(k)?.[0] ?? 0;
+  const think = value(9);
+  const reply = value(10);
+  // The final attempt may only report input or one output component.
+  // A complete split overrides a top-level total, never adds to it.
+  const hasSplit = fields.has(9) || fields.has(10);
+  const completeSplit = (fields.has(9) || fallback?.has(9)) && (fields.has(10) || fallback?.has(10));
+  let output;
+  if (fields.has(3)) {
+    output = value(3) || ((fields.get(9)?.[0] || 0) + (fields.get(10)?.[0] || 0));
+  } else if (hasSplit && completeSplit) {
+    output = think + reply;
+  } else {
+    output = value(3) || think + reply;
+  }
+  return { uncached: value(2), cached: value(5), output, think: Math.min(think, output) };
 }
 
 export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
@@ -127,10 +134,9 @@ export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
 
   const m1 = parsePbMap(top.get(1)[0]);
   const usageMap = parsePbMap(m1.get(4)?.[0] || Buffer.alloc(0));
-  const mainUsage = readUsageFields(usageMap, false);
+  const mainUsage = readUsageFields(usageMap);
   const ttft = parseDurationSec(m1.get(11)?.[0]);
   const streaming = parseDurationSec(m1.get(12)?.[0]);
-  const hasOutput = m1.has(4) && (usageMap.has(3) || (ttft !== null && streaming !== null));
 
   // Sum attempts cleanly if retries recorded token usage separately.
   const retries = m1.get(17) || [];
@@ -138,19 +144,21 @@ export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
   let sumCached = 0;
   let sumOutput = 0;
   let sumThink = 0;
+  let latest = mainUsage;
   if (retries.length > 0) {
+    latest = null;
     for (let i = 0; i < retries.length; i++) {
       const info = parsePbMap(retries[i]);
       const counters = parsePbMap(info.get(2)?.[0] || Buffer.alloc(0));
-      const finalSuccess = i === retries.length - 1 && !info.get(3)?.[0]?.length && hasOutput;
-      const hasRetryCounters = [2, 3, 5, 9, 10].some(k => counters.has(k));
-      const u = readUsageFields(finalSuccess && !hasRetryCounters ? usageMap : counters, finalSuccess);
+      const finalSuccess = i === retries.length - 1 && !info.get(3)?.[0]?.length;
+      const u = readUsageFields(counters, finalSuccess ? usageMap : undefined);
+      if (finalSuccess) latest = u;
       sumUncached += u.uncached;
       sumCached += u.cached;
       sumOutput += u.output;
       sumThink += u.think;
     }
-  } else if (mainUsage.reported || hasOutput) {
+  } else {
     sumUncached = mainUsage.uncached;
     sumCached = mainUsage.cached;
     sumOutput = mainUsage.output;
@@ -206,14 +214,14 @@ export function parseGenRow(idx, rawData, { includeContext = true } = {}) {
     idx,
     stepIndices,
     lastStepIndex,
-    contextTokens: mainUsage.uncached + mainUsage.cached,
-    latestUncached: mainUsage.uncached,
-    latestCached: mainUsage.cached,
+    contextTokens: latest ? latest.uncached + latest.cached : 0,
+    latestUncached: latest?.uncached ?? 0,
+    latestCached: latest?.cached ?? 0,
     uncached: sumUncached,
     cached: sumCached,
     output: sumOutput,
     thinking: sumThink,
-    latestOutput: mainUsage.output,
+    latestOutput: latest?.output ?? 0,
     ttft,
     streaming,
     maxContextTokens,
@@ -264,6 +272,11 @@ function parseStep(row) {
   };
 }
 
+export function generationDurationSec({ ttft, streaming }) {
+  const elapsed = value => Number.isFinite(value) && value > 0 ? value : 0;
+  return elapsed(ttft) + elapsed(streaming);
+}
+
 export function generationStepTiming(gen, stepsByIndex) {
   let startedAtMs = null;
   let endedAtMs = null;
@@ -281,7 +294,7 @@ export function generationStepTiming(gen, stepsByIndex) {
   }
   if (endedAtMs && startedAtMs && endedAtMs < startedAtMs) endedAtMs = null;
   if (!endedAtMs && startedAtMs) {
-    const durationMs = Math.round(1000 * (Math.max(0, gen.ttft || 0) + Math.max(0, gen.streaming || 0)));
+    const durationMs = Math.round(1000 * generationDurationSec(gen));
     if (Number.isFinite(durationMs) && durationMs > 0) endedAtMs = startedAtMs + durationMs;
   }
   return { startedAtMs, endedAtMs, firstStepIndex, lastStepIndex };
@@ -336,9 +349,7 @@ function addGenerationToTurn(turn, gen) {
     turn._ttftSum += gen.ttft;
     turn._ttftCount++;
   }
-  if (gen.ttft !== null && gen.streaming !== null && gen.ttft + gen.streaming >= 0) {
-    turn.modelSec += gen.ttft + gen.streaming;
-  }
+  turn.modelSec += generationDurationSec(gen);
   if (gen.streaming > 0 && gen.latestOutput > 0) {
     turn._timedOutput += gen.latestOutput;
     turn._timedModelSec += gen.streaming;
@@ -379,10 +390,7 @@ function addGenToModelMap(map, g) {
     cur._ttftSum += g.ttft;
     cur._ttftCount += 1;
   }
-  if (g.ttft !== null && g.streaming !== null) {
-    const dur = g.ttft + g.streaming;
-    if (dur >= 0) cur.modelSec += dur;
-  }
+  cur.modelSec += generationDurationSec(g);
   if (g.streaming !== null && g.streaming > 0 && g.latestOutput > 0) {
     cur._timedOutput += g.latestOutput;
     cur._timedModelSec += g.streaming;
@@ -661,10 +669,7 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
       ttftSum += g.ttft;
       ttftCount++;
     }
-    if (g.ttft !== null && g.streaming !== null) {
-      const dur = g.ttft + g.streaming;
-      if (dur >= 0) modelSec += dur;
-    }
+    modelSec += generationDurationSec(g);
     if (g.streaming !== null && g.streaming > 0 && g.latestOutput > 0) {
       timedOutput += g.latestOutput;
       timedModelSec += g.streaming;
@@ -782,10 +787,16 @@ function readDbSnapshot(dbPath, { includeTurns = false } = {}) {
       };
     });
 
+    // Preamble calls belong to the first turn. Missing step links inherit
+    // the last known anchor, never the newest turn in a later snapshot.
+    let anchor = turns[0];
     for (const g of parsedGens) {
       const refIdx = g.stepIndices.length ? Math.max(...g.stepIndices) : g.lastStepIndex;
-      const tIdx = findLastIndexLE(turns, t => t.userStepIndex, refIdx);
-      const turn = tIdx >= 0 ? turns[tIdx] : turns[turns.length - 1];
+      if (refIdx >= 0) {
+        const tIdx = findLastIndexLE(turns, t => t.userStepIndex, refIdx);
+        anchor = turns[Math.max(0, tIdx)];
+      }
+      const turn = anchor;
       if (!turn) continue;
       addGenerationToTurn(turn, g);
       if (g.model) turn.model = g.model;

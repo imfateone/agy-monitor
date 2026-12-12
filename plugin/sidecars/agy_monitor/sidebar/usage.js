@@ -138,8 +138,7 @@ function showUsageTip(tipKey, cx, cy) {
   const b = usageTipMap.get(tipKey);
   if (!el || !b) return;
   if (tipKey !== activeUsageTipKey || el.hidden) {
-    const d = lastUsageData;
-    const prefs = d?.prefs || lastData?.prefs || {};
+    const prefs = currentPrefs || {};
     const isEn = prefs.language === 'en';
     const L = I18N[isEn ? 'en' : 'zh-CN'];
     const pin = (b.uncached || 0) + (b.cached || 0);
@@ -175,7 +174,7 @@ function showUsageTip(tipKey, cx, cy) {
 function renderUsage(force = false) {
   const container = document.getElementById('view-usage');
   if (!container) return;
-  const prefs = lastUsageData?.prefs || lastData?.prefs || {};
+  const prefs = currentPrefs || {};
   const isEn = prefs.language === 'en';
   const L = I18N[isEn ? 'en' : 'zh-CN'];
   if (!lastUsageData) {
@@ -194,6 +193,7 @@ function renderUsage(force = false) {
   const prefsKey = (isEn ? 'en' : 'zh') + '|' + (prefs.showCostEstimate !== false ? '1' : '0');
   const renderSig = [
     stats.generatedAtMs || 0,
+    stats.usageStatus || 'ready',
     todayYmd,
     stats.dbCount || 0,
     prefsKey,
@@ -205,7 +205,8 @@ function renderUsage(force = false) {
     usageSelDay,
     usageSelHour,
   ].join('|');
-  if (!force && renderSig === lastUsageSig && lastUsageHtml) return;
+  // A partial scan can change live totals while preserving the last complete timestamp.
+  if (!force && stats.usageStatus !== 'stale' && renderSig === lastUsageSig && lastUsageHtml) return;
   lastUsageSig = renderSig;
   lastUsagePrefsKey = prefsKey;
 

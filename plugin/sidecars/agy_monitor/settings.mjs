@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -34,33 +34,69 @@ export function normalizeSettings(raw = {}) {
   return next;
 }
 
+function validateSettings(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('Settings must be an object');
+  }
+  for (const [key, allowed] of Object.entries(CHOICES)) {
+    if (Object.hasOwn(value, key) && !allowed.includes(value[key])) {
+      throw new TypeError('Invalid setting: ' + key);
+    }
+  }
+}
+
 export function createSettingsStore(filePath = join(homedir(), '.gemini', 'config', 'agy-monitor', 'settings.json')) {
   let cached = { ...DEFAULT_SETTINGS };
   let lastStamp = '';
+  let hasValidSettings = false;
+
+  function load() {
+    const st = statSync(filePath);
+    const stamp = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+    if (stamp !== lastStamp) {
+      const raw = JSON.parse(readFileSync(filePath, 'utf8'));
+      validateSettings(raw);
+      cached = normalizeSettings(raw);
+      hasValidSettings = true;
+      lastStamp = stamp;
+    }
+  }
 
   function read() {
     try {
-      const st = statSync(filePath);
-      const stamp = `${st.mtimeMs}:${st.size}`;
-      if (stamp !== lastStamp) {
-        cached = normalizeSettings(JSON.parse(readFileSync(filePath, 'utf8')));
-        lastStamp = stamp;
-      }
-    } catch {
-      cached = { ...DEFAULT_SETTINGS };
+      load();
+    } catch (error) {
+      // A transient read failure must not re-enable a feature the user disabled.
       lastStamp = '';
+      if (!hasValidSettings && error.code !== 'ENOENT') {
+        return { ...DEFAULT_SETTINGS, showCodexQuotaInSidebar: false };
+      }
     }
     return { ...cached };
   }
 
-  function update(patch = {}) {
-    const next = normalizeSettings({ ...read(), ...patch });
+  function update(patch) {
+    validateSettings(patch);
+    try {
+      load();
+    } catch (error) {
+      // Never overwrite unreadable or corrupt preferences with guessed defaults.
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const next = normalizeSettings({ ...cached, ...patch });
     mkdirSync(dirname(filePath), { recursive: true });
     const tmp = `${filePath}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
-    renameSync(tmp, filePath);
+    try {
+      writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, filePath);
+    } catch (error) {
+      try { unlinkSync(tmp); } catch {}
+      throw error;
+    }
+    cached = next;
+    hasValidSettings = true;
     lastStamp = '';
-    return read();
+    return { ...cached };
   }
 
   return { read, update };

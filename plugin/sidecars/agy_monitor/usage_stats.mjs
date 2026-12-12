@@ -1,13 +1,17 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { CACHE_IDLE_BUCKETS, CACHE_MIN_BUCKET_SAMPLES, CACHE_WARM_RATE, cacheIdleBucketIndex, modelKey } from './monitor_display.mjs';
 import { parsePbMap, parseTimestampMs } from './pb.mjs';
-import { generationStepTiming, isCompletedCompaction, isTransientSqliteLockError, parseGenRow, stampDb } from './telemetry.mjs';
+import { generationDurationSec, generationStepTiming, isCompletedCompaction, parseGenRow, stampDb } from './telemetry.mjs';
 
 const CACHE_VERSION = 4;
+// Keep the v4 archive format while rescanning older live snapshots once for
+// corrected retry counts, turn timing and missing timestamp attribution.
+const ACCOUNTING_REVISION = 3;
 const STEP_TS_FIELDS = new Set([1, 7, 8]);
 const USAGE_GEN_OPTIONS = { includeContext: false };
 
@@ -207,7 +211,7 @@ function summarizeCacheBuckets(buckets) {
 }
 
 function scanDbForUsage(dbPath) {
-  const fallbackMs = statSync(dbPath).mtimeMs;
+  const fallbackMs = fs.statSync(dbPath).mtimeMs;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   let stepRows = [];
   let genRows = [];
@@ -222,7 +226,7 @@ function scanDbForUsage(dbPath) {
       );
       if (!tables.has('gen_metadata')) {
         db.exec('COMMIT');
-        return { days: {}, hours: {}, cacheBuckets: {} };
+        return null; // The database may still be initializing.
       }
       if (tables.has('steps')) {
         const columns = new Set(db.prepare('PRAGMA table_info(steps)').all().map(row => row.name));
@@ -247,11 +251,13 @@ function scanDbForUsage(dbPath) {
 
   const stepsByIndex = new Map();
   let compactionIndex = -1;
+  let firstStepMs = null;
   for (const s of stepRows) {
     if (isCompletedCompaction(s)) compactionIndex = s.idx;
     const f = parsePbMap(s.metadata, STEP_TS_FIELDS);
     const start = parseTimestampMs(f.get(1)?.[0]);
     const end = parseTimestampMs(f.get(8)?.[0]) || parseTimestampMs(f.get(7)?.[0]);
+    firstStepMs ??= start || end || null;
     stepsByIndex.set(s.idx, {
       createdAtMs: Number.isFinite(start) && start > 0 ? start : null,
       endedAtMs: Number.isFinite(end) && end > 0 ? end : null,
@@ -263,6 +269,7 @@ function scanDbForUsage(dbPath) {
   const hours = {};
   const cacheBuckets = new Map();
   let previous = null;
+  let lastTimedCallMs = null;
   for (const r of genRows) {
     const pg = parseGenRow(r.idx, r.data, USAGE_GEN_OPTIONS);
     if (hasStepState) {
@@ -281,8 +288,7 @@ function scanDbForUsage(dbPath) {
     const reply = Math.max(0, output - thinking);
     const hasTtft = pg.ttft !== null && pg.ttft >= 0;
     const hasStream = pg.streaming !== null && pg.streaming >= 0;
-    const dur = (hasTtft ? pg.ttft : 0) + (hasStream ? pg.streaming : 0);
-    const modelSec = dur > 0 ? dur : 0;
+    const modelSec = generationDurationSec(pg);
     const latestOut = pg.latestOutput || 0;
     const timedOut = (hasStream && pg.streaming > 0 && latestOut > 0) ? latestOut : 0;
     const timedSec = timedOut > 0 ? pg.streaming : 0;
@@ -297,8 +303,12 @@ function scanDbForUsage(dbPath) {
     }
     if (!tsMs) {
       const step = stepsByIndex.get(pg.lastStepIndex);
-      tsMs = step?.createdAtMs || step?.endedAtMs || fallbackMs;
+      tsMs = step?.createdAtMs || step?.endedAtMs;
     }
+    // Re-reading or appending a database changes its mtime; keep unlinked
+    // usage in the same reporting period as its last known call instead.
+    if (tsMs) lastTimedCallMs = tsMs;
+    else tsMs = lastTimedCallMs || firstStepMs || fallbackMs;
 
     const dt = new Date(tsMs);
     const ymd = formatLocalYmd(tsMs);
@@ -368,104 +378,201 @@ function mergeBucketModels(bucket, modelMap) {
   }
 }
 
+function cacheStamp(path) {
+  try {
+    const s = fs.statSync(path, { bigint: true });
+    if (!s.isFile()) throw new Error('Usage cache is not a file');
+    return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function readUsageArchive(path) {
+  const raw = JSON.parse(fs.readFileSync(path, 'utf8'));
+  const record = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+  const buckets = map => record(map) && Object.values(map).every(models =>
+    record(models) && Object.values(models).every(stat => record(stat) && Number.isFinite(stat.total)));
+  if (![3, CACHE_VERSION].includes(raw?.version) || !record(raw.files)
+      || !Object.values(raw.files).every(entry => record(entry) && buckets(entry.days)
+        && (entry.hours === undefined || buckets(entry.hours)))) {
+    throw new Error('Invalid or unsupported usage archive');
+  }
+  return raw;
+}
+
+// A refresh failure may invalidate a stamp without changing the measurement.
+// Archive bookkeeping (including pruning hourly detail) is not a new scan.
+function sameMeasurement(disk, base) {
+  return disk && base && disk.accountingRevision === base.accountingRevision
+    && isDeepStrictEqual(disk.days, base.days) && isDeepStrictEqual(disk.cacheBuckets, base.cacheBuckets);
+}
+
 export function createUsageStatsCollector({
   convDir = join(homedir(), '.gemini', 'antigravity', 'conversations'),
   cacheFile = join(homedir(), '.gemini', 'config', 'agy-monitor', 'usage-stats-cache.json'),
 } = {}) {
-  let cache = { version: CACHE_VERSION, tz: '', files: {} };
-  let loaded = false;
-  let needsUpgrade = false;
+  let cache = null;
+  let diskStamp;
+  let committed = new Map();
+  let pendingPersist = false;
   let lastResult = null;
+  let lastResultTz = '';
 
-  function ensureLoaded() {
-    if (loaded) return;
-    loaded = true;
-    try {
-      const raw = JSON.parse(readFileSync(cacheFile, 'utf8'));
-      if ((raw?.version === CACHE_VERSION || raw?.version === 3) && raw.files && typeof raw.files === 'object') {
-        cache = { version: CACHE_VERSION, tz: typeof raw.tz === 'string' ? raw.tz : '', files: raw.files };
-        needsUpgrade = raw.version !== CACHE_VERSION;
+  function loadUnderLock() {
+    const stamp = cacheStamp(cacheFile);
+    if (cache && stamp === diskStamp) return false;
+    // Only a definite missing file permits initialization. A failed read,
+    // unknown format or invalid JSON must leave the archive untouched.
+    if (stamp === null && cache) {
+      diskStamp = null;
+      pendingPersist = true;
+      return false;
+    }
+    const raw = stamp === null ? { version: CACHE_VERSION, tz: '', files: {} } : readUsageArchive(cacheFile);
+    const baseline = new Map(Object.entries(raw.files));
+    let dirty = raw.version !== CACHE_VERSION;
+    if (cache && pendingPersist) {
+      // A failed rename may have left the only measurement of a deleted DB
+      // in memory. Keep it unless a peer has published a different revision.
+      for (const [key, entry] of Object.entries(cache.files)) {
+        // Successful scans replace the whole entry; an invalidation alone
+        // leaves the committed entry (and its daily totals) intact.
+        const base = committed.get(key);
+        if (!baseline.has(key) || (entry !== base && sameMeasurement(baseline.get(key), base))) {
+          raw.files[key] = { ...entry, tz: entry.tz ?? cache.tz };
+          dirty = true;
+        }
       }
-    } catch {}
+    }
+    cache = { version: CACHE_VERSION, tz: typeof raw.tz === 'string' ? raw.tz : '', files: raw.files };
+    committed = baseline;
+    diskStamp = stamp;
+    pendingPersist = dirty;
+    return true;
   }
 
   function persist() {
-    let tmp = '';
+    const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`;
     try {
-      mkdirSync(dirname(cacheFile), { recursive: true });
-      tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify(cache), 'utf8');
-      renameSync(tmp, cacheFile);
+      fs.writeFileSync(tmp, JSON.stringify(cache), 'utf8');
+      if (cacheStamp(cacheFile) !== diskStamp) throw new Error('Usage archive changed during scan');
+      fs.renameSync(tmp, cacheFile);
+      diskStamp = cacheStamp(cacheFile);
+      committed = new Map(Object.entries(cache.files));
       return true;
     } catch {
-      if (tmp) {
-        try { unlinkSync(tmp); } catch {}
-      }
+      try { fs.unlinkSync(tmp); } catch {}
       return false;
     }
   }
 
   function readStats({ nowMs = Date.now(), forceRefresh = false } = {}) {
-    ensureLoaded();
+    // SQLite's OS locks also release on process or worker termination. Keep
+    // the read/rebase, scan and atomic replacement inside one writer lease.
+    let lock;
+    try {
+      fs.mkdirSync(dirname(cacheFile), { recursive: true });
+      lock = new DatabaseSync(cacheFile + '.lock.sqlite');
+      lock.exec('PRAGMA busy_timeout = 500; BEGIN IMMEDIATE');
+      return scan(nowMs, forceRefresh);
+    } catch (err) {
+      // A peer archive may already have replaced the in-memory cache before
+      // the scan failed. Do not reuse an older aggregate on the next success.
+      if (lastResult) {
+        lastResult = { ...lastResult, usageStatus: 'stale' };
+        if (lastResult.todayYmd === formatLocalYmd(nowMs) && lastResultTz === getLocalTzSignature(nowMs)) return lastResult;
+      }
+      throw err;
+    } finally {
+      lock?.close();
+    }
+  }
+
+  function scan(nowMs, forceRefresh) {
+    const reloaded = loadUnderLock();
     const todayYmd = formatLocalYmd(nowMs);
     const keepSinceYmd = addLocalDaysYmd(todayYmd, -7);
     const tzSig = getLocalTzSignature(nowMs);
-    let dirty = needsUpgrade;
-
-    if (cache.tz !== tzSig) {
-      const hadTz = Boolean(cache.tz);
-      if (!hadTz || Object.keys(cache.files).length > 0) dirty = true;
-      cache = { version: CACHE_VERSION, tz: tzSig, files: {} };
+    let dirty = false;
+    let partial = false;
+    let dbFiles;
+    try {
+      dbFiles = fs.readdirSync(convDir).filter(f => f.endsWith('.db'));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      dbFiles = [];
     }
-
-    if (forceRefresh && Object.keys(cache.files).length > 0) {
-      cache.files = {};
-      dirty = true;
-    }
-
-    const dbFiles = existsSync(convDir) ? readdirSync(convDir).filter(f => f.endsWith('.db')) : [];
     const present = new Set(dbFiles);
 
-    if (!forceRefresh) {
-      for (const [key, entry] of Object.entries(cache.files)) {
-        if (present.has(key)) continue;
-        const oldHours = entry?.hours || {};
-        const pruned = pruneHoursMap(oldHours, keepSinceYmd);
-        if (!entry.archived || Object.keys(pruned).length !== Object.keys(oldHours).length) {
-          entry.hours = pruned;
-          entry.archived = true;
-          dirty = true;
-        }
+    // Rebucket available databases on timezone/DST changes. For deleted or
+    // unreadable databases, the saved day buckets are the only copy left.
+    const tzChanged = cache.tz !== tzSig;
+    for (const [key, entry] of Object.entries(cache.files)) {
+      if (!entry) continue;
+      if (tzChanged) entry.tz ??= cache.tz;
+      if (present.has(key)) continue;
+      const oldHours = entry.hours || {};
+      const pruned = pruneHoursMap(oldHours, keepSinceYmd);
+      if (!entry.archived || Object.keys(pruned).length !== Object.keys(oldHours).length) {
+        entry.hours = pruned;
+        entry.archived = true;
+        dirty = true;
       }
+    }
+    if (tzChanged) {
+      cache.tz = tzSig;
+      dirty = true;
     }
 
     for (const file of dbFiles) {
       const fullPath = join(convDir, file);
       const stamp = stampDb(fullPath);
-      if (!stamp) continue;
       const prev = cache.files[file];
-      if (!forceRefresh && prev?.stamp === stamp && !prev.archived && prev.cacheBuckets) continue;
+      if (!stamp) {
+        // Files can disappear between readdir, stampDb and this check.
+        // Retain the prior record; a new zero-byte placeholder has no usage yet.
+        try {
+          if (fs.statSync(fullPath).size > 0 || prev) partial = true;
+        } catch (err) {
+          if (err.code !== 'ENOENT') partial = true;
+        }
+        continue;
+      }
+      // A forced refresh requests a rescan; it is never an archive purge.
+      if (!forceRefresh && prev?.stamp === stamp && !prev.archived && prev.cacheBuckets
+          && prev.accountingRevision === ACCOUNTING_REVISION && (prev.tz ?? tzSig) === tzSig) continue;
 
       try {
         const scanned = scanDbForUsage(fullPath);
+        if (!scanned) {
+          if (prev) partial = true;
+          continue;
+        }
         cache.files[file] = {
           stamp,
+          accountingRevision: ACCOUNTING_REVISION,
           days: scanned.days,
           hours: pruneHoursMap(scanned.hours, keepSinceYmd),
           cacheBuckets: scanned.cacheBuckets,
         };
         dirty = true;
-      } catch (err) {
-        if (isTransientSqliteLockError(err)) {
-          // Keep last valid snapshot if database is temporarily locked by writer
-        } else if (!prev) {
-          cache.files[file] = { stamp, days: {}, hours: {}, cacheBuckets: {} };
+      } catch {
+        partial = true;
+        // Retain valid data and retry even if the file stamp doesn't change.
+        // A read error is not a successful empty measurement.
+        if (prev?.stamp === stamp) {
+          prev.stamp = null;
+          dirty = true;
         }
       }
     }
 
-    if (dirty && persist()) needsUpgrade = false;
-    if (!dirty && lastResult?.todayYmd === todayYmd && lastResult.dbCount === dbFiles.length) {
+    if (partial && !lastResult && !Object.keys(cache.files).length) throw new Error('Usage history unavailable');
+    if (dirty || pendingPersist) pendingPersist = !persist();
+    if (!dirty && !reloaded && !partial && lastResult?.usageStatus === 'ready'
+        && lastResult.todayYmd === todayYmd && lastResult.dbCount === dbFiles.length) {
       return lastResult;
     }
 
@@ -499,9 +606,11 @@ export function createUsageStatsCollector({
       }
     }
 
+    lastResultTz = tzSig;
     lastResult = {
       version: CACHE_VERSION,
-      generatedAtMs: nowMs,
+      usageStatus: partial ? 'stale' : 'ready',
+      generatedAtMs: partial ? lastResult?.generatedAtMs ?? null : nowMs,
       todayYmd,
       dbCount: dbFiles.length,
       days,
@@ -592,13 +701,18 @@ export function createAsyncUsageStatsCollector({
   async function readStats({ nowMs = Date.now(), forceRefresh = false } = {}) {
     const todayYmd = formatLocalYmd(nowMs);
     const tzSig = getLocalTzSignature(nowMs);
-    if (!forceRefresh && lastSnapshot?.todayYmd === todayYmd && lastTz === tzSig && Date.now() - lastFreshAt < staleMs) {
+    if (closed) throw new Error('collector closed');
+    if (!forceRefresh && lastSnapshot?.usageStatus === 'ready' && lastSnapshot.todayYmd === todayYmd
+        && lastTz === tzSig && Date.now() - lastFreshAt < staleMs) {
       return lastSnapshot;
     }
     try {
       return await runWorkerScan({ nowMs, forceRefresh, key: todayYmd + '|' + tzSig });
     } catch (err) {
-      if (!closed && !forceRefresh && lastSnapshot?.todayYmd === todayYmd && lastTz === tzSig) return lastSnapshot;
+      if (!closed && lastSnapshot?.todayYmd === todayYmd && lastTz === tzSig) {
+        lastSnapshot = { ...lastSnapshot, usageStatus: 'stale' };
+        return lastSnapshot;
+      }
       throw err;
     }
   }

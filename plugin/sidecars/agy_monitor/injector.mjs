@@ -215,9 +215,10 @@ export function startMonitorInjector(getPayload, options = {}) {
             continue;
           }
           if (Number.isFinite(st.matchedTurnFooters)) matchedTurnFooters = st.matchedTurnFooters;
-          const m = String(st.path || '').match(/\/c\/([0-9a-f-]{36})/);
-          const data = await getPayload(m ? m[1] : '', { exact: true, focused: !!st.focused });
-          if (!data || stopped) {
+          const requestedPath = String(st.path || '');
+          const conversationId = requestedPath.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1] || '';
+          const data = await getPayload(conversationId, { exact: true, focused: !!st.focused });
+          if (!data || stopped || (data.conversationId && data.conversationId !== conversationId)) {
             pagesReport.push({ url: String(target.url || '').split('?')[0].slice(0, 120), st });
             continue;
           }
@@ -229,6 +230,11 @@ export function startMonitorInjector(getPayload, options = {}) {
           if (entry.lastPayload !== json || entry.lastPath !== st.path || !st.hasData) {
             const ok = await evaluate(entry, `globalThis.__agyMonitorDeck?.apply(${json},${JSON.stringify(st.path)},${owner})??false`, target.id);
             if (ok === 'superseded') { await stop(); process.exit(0); return; }
+            if (!ok) {
+              // The page may have changed while its telemetry was being collected.
+              entry.lastPath = entry.lastRevision = entry.lastPayload = '';
+              continue;
+            }
             if (ok) {
               entry.lastPayload = data.revision ? '' : json;
               entry.lastRevision = data.revision;

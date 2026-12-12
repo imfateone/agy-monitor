@@ -35,26 +35,131 @@ function apiParams() {
 
 async function fetchWithTimeout(url, opts = {}, timeoutMs = 6000) {
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      ctrl?.abort();
+      reject(new Error('Request timed out'));
+    }, timeoutMs);
+  });
   try {
-    return await fetch(url, ctrl ? { ...opts, signal: ctrl.signal } : opts);
+    const request = (async () => {
+      const res = await fetch(url, ctrl ? { ...opts, signal: ctrl.signal } : opts);
+      if (!res.ok) throw new Error('Request failed: ' + res.status);
+      // Fetch resolves at headers; keep the deadline active until JSON is consumed.
+      return res.json();
+    })();
+    return await Promise.race([request, deadline]);
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
-async function saveSetting(patch) {
-  const { token } = apiParams();
-  const headers = { 'Content-Type': 'application/json', ...(token ? { 'X-Sidecar-Token': token } : {}) };
-  try {
-    const res = await fetchWithTimeout('/api/settings', { method: 'POST', headers, body: JSON.stringify(patch) }, 5000);
-    if (res.ok && lastData) {
-      const prefs = await res.json();
-      if (prefs.language) render({ ...lastData, prefs }, true);
+let settingsWrites = Promise.resolve();
+let settingsRevision = 0;
+let currentPrefs = null;
+const failedSettings = new Set();
+const settingLabels = {
+  language: 'optLang', enableFooterBar: 'optFooter', enableTurnPills: 'optTurn',
+  showQuotaInFooter: 'optFooterQuota', showQuotaInSidebar: 'optQuota',
+  showCodexQuotaInSidebar: 'optCodexQuota', cacheExpiryMode: 'optCacheMode',
+  cacheTtlPreset: 'optCacheTtl', showCostEstimate: 'optCost',
+};
+
+function acceptPreferences(prefs) {
+  if (!prefs?.language) return;
+  const changed = currentPrefs?.language !== prefs.language || currentPrefs?.showCostEstimate !== prefs.showCostEstimate;
+  currentPrefs = prefs;
+  if (lastData) lastData = { ...lastData, prefs };
+  if (changed && lastUsageData) hideUsageTip();
+}
+
+function showNotice(id, text, role = 'status') {
+  let notice = document.getElementById(id);
+  if (!text) { notice?.remove?.(); return; }
+  const overview = document.getElementById('view-overview');
+  const parent = document.getElementById('view-settings')?.parentElement;
+  if (!notice && parent) {
+    notice = document.createElement('p');
+    notice.id = id;
+    notice.setAttribute('role', role);
+    parent.insertBefore(notice, overview);
+  }
+  if (notice && notice.textContent !== text) notice.textContent = text;
+}
+
+function showSaveError(patch, failed) {
+  for (const key of Object.keys(patch)) {
+    if (failed) failedSettings.add(key);
+    else failedSettings.delete(key);
+  }
+  const isEn = currentPrefs?.language === 'en';
+  const labels = I18N[isEn ? 'en' : 'zh-CN'];
+  const fields = [...failedSettings].map(key => labels?.[settingLabels[key]] || key).join(isEn ? ', ' : '、');
+  showNotice('agy-settings-error', !fields ? '' : isEn
+    ? 'Could not confirm the change. Check the setting and try again: ' + fields
+    : '设置未能确认保存，请检查后重试：' + fields, 'alert');
+}
+
+let telemetryOkAt = null;
+let usageOkAt = null;
+let telemetryFailed = false;
+let usageFailed = false;
+let quotaViewExpired = false;
+
+function refreshStatus() {
+  const now = Date.now();
+  const overdue = (at, ttl) => Number.isFinite(at) && (now < at || now - at >= ttl);
+  const expired = overdue(telemetryOkAt, 60000);
+  if (quotaViewExpired !== expired) {
+    quotaViewExpired = expired;
+    // Keep the raw snapshot: a successful "unchanged" reply can revalidate it.
+    if (lastData && currentTab === 'overview') render(lastData, true);
+  }
+  const isEn = currentPrefs?.language === 'en';
+  let text = '';
+  if (currentTab === 'usage') {
+    if (usageFailed || lastUsageData?.usageStatus === 'stale' || overdue(usageOkAt, 35000)) {
+      if (!lastUsageData) text = isEn ? 'Usage unavailable. Retrying…' : '用量暂不可用，正在重试…';
+      else {
+        const at = lastUsageData.generatedAtMs;
+        const when = Number.isFinite(at) ? new Date(at).toLocaleString(isEn ? 'en-US' : 'zh-CN') : '';
+        text = (isEn ? 'Usage refresh failed. Showing saved data' : '用量刷新失败，显示上次数据') + (when ? ' · ' + when : '');
+      }
     }
-  } catch {}
-  lastTelemetryKey = '';
-  void refresh(true);
+  } else if (telemetryFailed || (currentTab !== 'settings' && overdue(telemetryOkAt, 10000))) {
+    text = lastData
+      ? (isEn ? 'Monitor disconnected. Showing last known data.' : '监控连接中断，显示上次数据。')
+      : (isEn ? 'Monitor unavailable. Retrying…' : '监控暂不可用，正在重试…');
+  }
+  showNotice('agy-refresh-status', text);
+}
+
+function saveSetting(patch) {
+  // Serialize rapid changes; an old GET must not overwrite a newer POST.
+  settingsWrites = settingsWrites.then(async () => {
+    const { token } = apiParams();
+    const headers = { 'Content-Type': 'application/json', ...(token ? { 'X-Sidecar-Token': token } : {}) };
+    settingsRevision++;
+    try {
+      const prefs = await fetchWithTimeout('/api/settings', { method: 'POST', headers, body: JSON.stringify(patch) }, 5000);
+      if (!prefs?.language || Object.entries(patch).some(([k, v]) => prefs[k] !== v)) {
+        throw new Error('Settings update not confirmed');
+      }
+      acceptPreferences(prefs);
+      if (lastData || currentTab === 'settings') render(lastData, true);
+      else if (currentTab === 'usage' && lastUsageData) renderUsage(true);
+      showSaveError(patch, false);
+    } catch {
+      if (lastData || currentTab === 'settings') render(lastData, true);
+      showSaveError(patch, true);
+    } finally {
+      settingsRevision++;
+      lastTelemetryKey = '';
+      void refresh(true);
+    }
+  });
+  return settingsWrites;
 }
 
 function renderModelCardHtml(m, L, isEn) {
@@ -105,18 +210,21 @@ function renderQuotaWindows(buckets, isEn) {
 }
 
 function renderQuotaCard(d, L, isEn) {
-  if (d.prefs?.showQuotaInSidebar === false || d.cloudPaygo || !d.quotaGroups?.length) return '';
+  if (d.prefs?.showQuotaInSidebar === false || d.cloudPaygo) return '';
+  const statusText = quotaStatusText(d, isEn);
+  if (!d.quotaGroups?.length && !statusText) return '';
+  const status = statusText ? '<div class="q-lbl" data-quota-status>' + esc(statusText) + '</div>' : '';
   const current = matchQuotaGroup(d.quotaGroups, d.session);
-  const groups = d.quotaGroups.map(group => {
+  const groups = (d.quotaGroups || []).map(group => {
     const windows = renderQuotaWindows(group.buckets, isEn);
     const active = group === current;
     return '<div class="quota-group" data-active="' + active + '" title="' + esc(group.description) + '">'
       + '<div class="row"><span class="quota-name">' + esc(group.displayName || L.quotaTitle) + '</span>'
       + (active ? '<span class="q-lbl">' + L.quotaActive + '</span>' : '') + '</div>' + (windows || '—') + '</div>';
   }).join('');
-  const unavailable = !current && (d.session?.model || d.session?.modelId)
+  const unavailable = !current && groups && (d.session?.model || d.session?.modelId)
     ? '<div class="q-lbl" data-quota-unavailable>' + L.quotaUnavailable + '</div>' : '';
-  return '<div class="card"><div class="card-head"><span class="card-title">' + SVG_CTX + '<span>' + L.quotaTitle + '</span></span></div><div class="rows">' + unavailable + groups + '</div></div>';
+  return '<div class="card"><div class="card-head"><span class="card-title">' + SVG_CTX + '<span>' + L.quotaTitle + '</span></span></div><div class="rows">' + status + unavailable + groups + '</div></div>';
 }
 
 function renderCodexQuotaCard(d, L, isEn) {
@@ -159,7 +267,16 @@ function refreshOverviewClocks() {
 }
 
 function render(d, force = false) {
-  lastData = d;
+  // Navigation may clear the conversation during a settings write. Rebuild
+  // the controls from confirmed preferences without inventing telemetry.
+  if (!d) {
+    if (currentTab !== 'settings' || !currentPrefs) return;
+    d = { prefs: currentPrefs };
+  } else {
+    if (!currentPrefs && d.prefs) currentPrefs = d.prefs;
+    if (currentPrefs && d.prefs !== currentPrefs) d = { ...d, prefs: currentPrefs };
+    lastData = d;
+  }
   const isEn = d.prefs?.language === 'en';
   const language = isEn ? 'en' : 'zh-CN';
   const L = I18N[language];
@@ -190,7 +307,11 @@ function render(d, force = false) {
     const segs = cats.map(item => '<span class="bar-seg" style="width:' + Math.max(0.5, (item.tokens / barDenom) * 100).toFixed(2) + '%;background:' + esc(item.color) + '"></span>').join('');
     const catRows = cats.map(item => '<div class="row"><span class="row-k"><span class="dot" style="background:' + esc(item.color) + '"></span><span>' + esc(isEn ? item.en : item.zh) + '</span></span><span class="row-v">~' + fmtCompact(item.tokens) + '</span></div>').join('');
 
-    const quotaHtml = renderQuotaCard(d, L, isEn) + renderCodexQuotaCard(d, L, isEn);
+    const displayed = quotaViewExpired ? {
+      ...d, quotaGroups: [], quotaStatus: 'unavailable',
+      codexQuota: d.codexQuota ? { status: 'unavailable', groups: [] } : null,
+    } : d;
+    const quotaHtml = renderQuotaCard(displayed, L, isEn) + renderCodexQuotaCard(displayed, L, isEn);
 
     const cdp = d.cdp || {};
     const cdpBadge = cdp.cdpState === 'ok'
@@ -326,7 +447,7 @@ function render(d, force = false) {
   }
 
   const settingsKey = currentTab === 'settings' ? JSON.stringify(d.prefs) : '';
-  if (currentTab === 'settings' && (!settingsEl.innerHTML || settingsKey !== lastSettingsKey)) {
+  if (currentTab === 'settings' && (force || !settingsEl.innerHTML || settingsKey !== lastSettingsKey)) {
     lastSettingsKey = settingsKey;
     const p = d.prefs || {};
     const options = (values, selected) => values.map(([value, label]) =>

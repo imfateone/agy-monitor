@@ -1657,6 +1657,20 @@ test('runtime bundle and sidebar HTML compile cleanly and mount outside composer
   assert.equal(clock.dataset.cacheLevel, 'warm');
   assert.equal(quota.hidden, false);
   assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '5h 50% · 周 95%');
+  ctx.__agyMonitorDeck.apply({
+    ...monitoring, quotaStatus: 'stale', quotaLastSuccessAtMs: now - 10_000,
+  }, ctx.location.pathname, 123456);
+  assert.match(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, /^旧数据 · 5h 50%/);
+  assert.match(quota.title, /上次更新/);
+  quota.dispatchEvent('click', { stopPropagation() {} });
+  assert.match(popCard.innerHTML, /配额数据可能已过期/);
+  ctx.__agyMonitorDeck.apply({
+    ...monitoring, quotaGroups: [], quotaStatus: 'unavailable',
+  }, ctx.location.pathname, 123456);
+  assert.equal(footerHost.shadowRoot.querySelector('[data-v="quota"]').textContent, '配额 —');
+  assert.match(popCard.innerHTML, /暂时无法读取模型配额/);
+  assert.doesNotMatch(popCard.innerHTML, /95%/);
+  quota.dispatchEvent('click', { stopPropagation() {} });
   now += 1000;
   footerTick();
   assert.equal(clock.textContent, '上次命中 · 闲置 0:01');
@@ -1975,7 +1989,7 @@ test('createUsageStatsCollector splits days cleanly, avoids subagent double coun
     assert.equal(neonStat.timedOutput, 240);
     assert.ok(Math.abs(neonStat.timedModelSec - 2.5) < 1e-6);
 
-    // Delete archPath from disk: normal refresh preserves archived history; forceRefresh clears stale deleted DB
+    // A forced rescan, like normal refresh, must preserve deleted-DB archives.
     rmSync(archPath, { force: true });
     rmSync(`${archPath}-wal`, { force: true });
     rmSync(`${archPath}-shm`, { force: true });
@@ -1984,8 +1998,8 @@ test('createUsageStatsCollector splits days cleanly, avoids subagent double coun
     assert.equal(sArch.days[todayYmd].total, 18500 + 1120 + 1240);
 
     const sForce = createUsageStatsCollector({ convDir, cacheFile }).readStats({ nowMs: todayMs, forceRefresh: true });
-    assert.equal(sForce.days[todayYmd].byModel['Gemini 4 Neon'], undefined);
-    assert.equal(sForce.days[todayYmd].total, 18500);
+    assert.equal(sForce.days[todayYmd].byModel['Gemini 4 Neon'].total, 1240);
+    assert.equal(sForce.days[todayYmd].total, sArch.days[todayYmd].total);
   } finally {
     try { cDb?.close(); } catch {}
     try { mDb?.close(); } catch {}

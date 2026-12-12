@@ -220,6 +220,18 @@ export function parseQuotaBuckets(rawBuckets, isEn) {
   return buckets.sort((a, b) => a.rank - b.rank);
 }
 
+export function quotaStatusText(data, isEn) {
+  if (data?.quotaStatus === 'unavailable') {
+    return isEn ? 'Model quota is unavailable.' : '暂时无法读取模型配额。';
+  }
+  if (data?.quotaStatus !== 'stale') return '';
+  const at = data.quotaLastSuccessAtMs;
+  const label = isEn ? 'Quota may be out of date.' : '配额数据可能已过期。';
+  if (!Number.isFinite(at)) return label;
+  const time = new Date(at).toLocaleTimeString(isEn ? 'en-US' : 'zh-CN');
+  return label + (isEn ? ' Last updated: ' : '上次更新：') + time;
+}
+
 export function quotaResetDisplay(resetAtMs, isEn, nowMs = Date.now()) {
   if (!Number.isFinite(resetAtMs)) return '';
   const minutes = Math.ceil((resetAtMs - nowMs) / 60000);
@@ -246,6 +258,6 @@ export function getMonitorDisplayScript() {
     'const CACHE_WARM_RATE = ' + CACHE_WARM_RATE + ';',
     'const CACHE_MIN_PROFILE_SAMPLES = ' + CACHE_MIN_PROFILE_SAMPLES + ';',
     'const CACHE_BUCKET_LABELS = ' + JSON.stringify(CACHE_BUCKET_LABELS) + ';',
-    ...[cacheIdleBucketIndex, formatShortTime, referenceCacheLevel, observedCacheLevel, cacheExpiryDisplay, modelKey, matchQuotaGroup, parseQuotaBuckets, quotaResetDisplay, updateQuotaResetTimes].map(fn => fn.toString()),
+    ...[cacheIdleBucketIndex, formatShortTime, referenceCacheLevel, observedCacheLevel, cacheExpiryDisplay, modelKey, matchQuotaGroup, parseQuotaBuckets, quotaStatusText, quotaResetDisplay, updateQuotaResetTimes].map(fn => fn.toString()),
   ].join('\n');
 }

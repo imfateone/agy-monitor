@@ -195,9 +195,11 @@ function buildTurnCardHtml(turn, prefs, subTab = 'summary') {
 
 function buildQuotaCardHtml(d, quotaGroup, quotaBuckets) {
   const isEn = d.prefs?.language === 'en';
+  const status = quotaStatusText(d, isEn);
+  const note = status ? `<div class="agm-row"><span class="agm-row-k">${esc(status)}</span></div>` : '';
   if (!quotaBuckets.length) {
     const text = isEn ? 'No quota was reported for this model.' : '宿主未上报当前模型的额度。';
-    return `<div class="agm-row"><span class="agm-row-k">${text}</span></div>`;
+    return note || `<div class="agm-row"><span class="agm-row-k">${text}</span></div>`;
   }
   const rows = quotaBuckets.map(bucket => {
     const reset = Number.isFinite(bucket.resetAtMs)
@@ -207,5 +209,5 @@ function buildQuotaCardHtml(d, quotaGroup, quotaBuckets) {
       <div class="agm-bar"><span style="width:${bucket.pct}%;background:${contextColor(100 - bucket.pct)}"></span></div>${reset}`;
   }).join('');
   return `<div class="agm-ctx-head"><span class="agm-ctx-title">${esc(quotaGroup.displayName || (isEn ? 'Model quota' : '模型配额'))}</span></div>
-    <div class="agm-rows">${rows}</div>`;
+    <div class="agm-rows">${note}${rows}</div>`;
 }

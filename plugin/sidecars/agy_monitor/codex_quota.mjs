@@ -16,9 +16,24 @@ const CLIENT_VERSION = (() => {
 })();
 let desktopCli = '';
 
+// Codex uses its own stored login. Do not forward host session credentials,
+// API keys, or unrelated environment variables to the CLI and helper processes.
+const CLI_ENV = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'COMSPEC', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
+  'HOME', 'HOMEDRIVE', 'HOMEPATH', 'USER', 'USERNAME', 'USERPROFILE', 'LOGNAME', 'APPDATA',
+  'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432',
+  'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+]);
+
+export function codexChildEnv(env = process.env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => CLI_ENV.has(name.toUpperCase())));
+}
+
 export function requestCodexRateLimits(command, args, signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { signal, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(command, args, { signal, env: codexChildEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     const lines = createInterface({ input: child.stdout });
     let result;
     let failed = false;
@@ -68,7 +83,7 @@ async function findDesktopCli(signal) {
     const { stdout } = await execFileAsync('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
       '(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation',
-    ], { windowsHide: true, timeout: 4000, signal });
+    ], { env: codexChildEnv(), windowsHide: true, timeout: 4000, signal });
     const location = stdout.trim();
     const path = location && join(location, 'app', 'resources', 'codex.exe');
     return path && existsSync(path) ? path : '';

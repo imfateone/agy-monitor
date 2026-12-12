@@ -13,6 +13,6 @@
     "url": "https://github.com/imfateone/agy-monitor.git"
   },
   "scripts": {
-    "test": "node --test plugin/test/telemetry.test.mjs"
+    "test": "node --test plugin/test/telemetry.test.mjs plugin/test/usage-review-regressions.test.mjs plugin/test/installation-ui-review.test.mjs test/installer.test.mjs"
   }
 }

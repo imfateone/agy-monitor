@@ -17,15 +17,35 @@ const settingsStore = createSettingsStore();
 const snapshotCache = createSnapshotCache(buildConversationTelemetry);
 const usageStatsCollector = createAsyncUsageStatsCollector({ convDir: CONV_DIR });
 
-export function createQuotaFetcher() {
-  let cachedQuota = { quotaGroups: [], cloudPaygo: false };
-  let quotaKey = '';
-  let lastQuotaAt = -Infinity;
-  let quotaInFlight = null;
+const QUOTA_REFRESH_MS = 10_000;
+const QUOTA_MAX_AGE_MS = 60_000;
+const NO_QUOTA = Object.freeze({ quotaGroups: [], cloudPaygo: false, quotaStatus: 'unavailable' });
+
+function quotaGroup(group) {
+  if (!group || !Array.isArray(group.buckets) || !group.buckets.length) {
+    throw new Error('Missing quota buckets');
+  }
+  for (const bucket of group.buckets) {
+    const raw = bucket?.remainingFraction;
+    // Proto JSON may omit zero; only a real reset timestamp confirms that case.
+    if (raw == null && typeof bucket?.resetTime === 'string' && Number.isFinite(Date.parse(bucket.resetTime))) continue;
+    const fraction = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+    if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) throw new Error('Invalid quota fraction');
+  }
+  return {
+    displayName: group.displayName || group.label || '',
+    description: group.description || '',
+    buckets: group.buckets,
+    models: [...new Set([group.models, group.modelIds].filter(Array.isArray).flat()
+      .flatMap(model => typeof model === 'string' ? [model] : [model?.modelId, model?.id, model?.displayName, model?.label])
+      .filter(model => typeof model === 'string' && model.trim()))],
+  };
+}
+
+export function createQuotaFetcher({ now = Date.now } = {}) {
+  let session = null;
 
   return async function fetchQuota() {
-    if (Date.now() - lastQuotaAt < 10000) return cachedQuota;
-    if (quotaInFlight) return quotaKey ? cachedQuota : quotaInFlight;
     const rawAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
     const lsUrl = rawAddr ? URL.parse(`http://${rawAddr}`) : null;
     const lsPort = Number(lsUrl?.port);
@@ -34,9 +54,25 @@ export function createQuotaFetcher() {
       !csrf || !lsUrl || !['127.0.0.1', '[::1]', 'localhost'].includes(lsUrl.hostname)
       || !lsUrl.port || !Number.isInteger(lsPort) || lsPort < 1 || lsPort > 65535
       || lsUrl.username || lsUrl.password || lsUrl.pathname !== '/' || lsUrl.search || lsUrl.hash
-    ) return cachedQuota;
-    const hasPreviousQuota = Boolean(quotaKey);
-    quotaInFlight = (async () => {
+    ) {
+      session = null;
+      return NO_QUOTA;
+    }
+
+    // Cache only within a single host session. A pending response from the
+    // previous connection must never repopulate a newer session's quota.
+    if (!session || session.address !== rawAddr || session.csrf !== csrf) {
+      session = { address: rawAddr, csrf, snapshot: NO_QUOTA, key: '', validAt: -Infinity, attemptedAt: -Infinity, pending: null };
+    }
+    const state = session;
+    const current = now();
+    const age = current - state.validAt;
+    if (age < 0 || age >= QUOTA_MAX_AGE_MS) state.snapshot = NO_QUOTA;
+    if (state.pending) return state.snapshot !== NO_QUOTA ? state.snapshot : state.pending;
+    if (current >= state.attemptedAt && current - state.attemptedAt < QUOTA_REFRESH_MS) return state.snapshot;
+    const previous = state.snapshot;
+
+    state.pending = (async () => {
       const call = method => fetch(new URL(`/exa.language_server_pb.LanguageServerService/${method}`, lsUrl), {
         method: 'POST',
         redirect: 'error',
@@ -46,38 +82,40 @@ export function createQuotaFetcher() {
       });
       try {
         const res = await call('RetrieveUserQuotaSummary');
-        if (res.ok) {
-          const data = await res.json();
-          const groups = data?.response?.groups ?? data?.groups;
-          const quotaGroups = Array.isArray(groups) ? groups.filter(g => g && typeof g === 'object').map(g => ({
-            displayName: g.displayName || g.label || '',
-            description: g.description || '',
-            buckets: Array.isArray(g.buckets) ? g.buckets : [],
-            models: [...new Set([g.models, g.modelIds].filter(Array.isArray).flat()
-              .flatMap(model => typeof model === 'string' ? [model] : [model?.modelId, model?.id, model?.displayName, model?.label])
-              .filter(model => typeof model === 'string' && model.trim()))],
-          })) : [];
-          let cloudPaygo = false;
-          if (quotaGroups.length === 0) {
-            try {
-              const st = await call('GetUserStatus');
-              if (st.ok) cloudPaygo = (await st.json())?.userStatus?.userTier?.id === 'agy-business-paygo-tier';
-            } catch {}
-          }
-          const nextQuota = { quotaGroups, cloudPaygo };
-          const nextKey = JSON.stringify(nextQuota);
-          if (quotaKey !== nextKey) {
-            cachedQuota = nextQuota;
-            quotaKey = nextKey;
-          }
+        if (!res.ok) throw new Error('Quota request failed');
+        const data = await res.json();
+        const groups = data?.response?.groups ?? data?.groups;
+        if (groups != null && !Array.isArray(groups)) throw new Error('Unexpected quota response');
+        const quotaGroups = (groups ?? []).map(quotaGroup);
+        let cloudPaygo = false;
+        if (!quotaGroups.length) {
+          // Only a confirmed pay-as-you-go account intentionally has no pools.
+          const st = await call('GetUserStatus');
+          if (st.ok) cloudPaygo = (await st.json())?.userStatus?.userTier?.id === 'agy-business-paygo-tier';
+          if (!cloudPaygo) throw new Error('Missing quota data');
         }
-      } catch {}
-      return cachedQuota;
+        const next = { quotaGroups, cloudPaygo, quotaStatus: 'ready' };
+        const key = JSON.stringify(next);
+        if (state.snapshot.quotaStatus !== 'ready' || state.key !== key) {
+          state.snapshot = next;
+          state.key = key;
+        }
+        state.validAt = now();
+      } catch {
+        const elapsed = now() - state.validAt;
+        if (elapsed < 0 || elapsed >= QUOTA_MAX_AGE_MS || !state.snapshot.quotaGroups.length) {
+          state.snapshot = NO_QUOTA;
+        } else if (state.snapshot.quotaStatus !== 'stale') {
+          state.snapshot = { ...state.snapshot, quotaStatus: 'stale', quotaLastSuccessAtMs: state.validAt };
+        }
+      }
+      return session === state ? state.snapshot : NO_QUOTA;
     })().finally(() => {
-      lastQuotaAt = Date.now();
-      quotaInFlight = null;
+      state.attemptedAt = now();
+      state.pending = null;
     });
-    return hasPreviousQuota ? cachedQuota : quotaInFlight;
+    // Fresh data remains visible during background refresh; cold reads wait.
+    return previous !== NO_QUOTA ? previous : state.pending;
   };
 }
 
@@ -141,7 +179,9 @@ export function createTelemetryController({
     if (exact) {
       if (safeId && (focused || !lastDeckConvId)) lastDeckConvId = safeId;
       targetId = safeId;
-    } else if (safeId && existsSync(join(convDir, `${safeId}.db`))) {
+    } else if (convId) {
+      // An explicit sidebar target is authoritative even before its DB exists.
+      // It still receives sidebar-only data such as Codex quota.
       targetId = safeId;
     } else if (lastDeckConvId && existsSync(join(convDir, `${lastDeckConvId}.db`))) {
       targetId = lastDeckConvId;

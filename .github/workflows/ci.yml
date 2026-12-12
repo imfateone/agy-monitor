@@ -31,7 +31,7 @@ jobs:
           if(root!==plugin){console.error('Version mismatch:',root,plugin);process.exit(1);}
           console.log('Manifest version:',root);"
 
-      - name: Run unit tests
+      - name: Run unit tests and isolated installer rollback fixtures
         run: npm test
 
       - name: Validate Unix installer
@@ -41,7 +41,7 @@ jobs:
           bash -n install.sh
           ./install.sh --target "$RUNNER_TEMP/agy-monitor-ci"
 
-      - name: Validate Windows installer syntax
+      - name: Validate Windows installer in a temporary target
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -52,3 +52,4 @@ jobs:
             exit 1
           }
           Write-Host "install.ps1 syntax OK"
+          ./install.ps1 -NoShortcut -Target (Join-Path $env:RUNNER_TEMP "agy-monitor-ci")

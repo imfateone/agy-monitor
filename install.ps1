@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [switch]$NoShortcut,
-    [switch]$CreateMonitorShortcut
+    [switch]$CreateMonitorShortcut,
+    [ValidateNotNullOrEmpty()][string]$Target
 )
 
 $ErrorActionPreference = "Stop"
@@ -325,6 +326,7 @@ function New-PageMonitorShortcut {
     }
 }
 
+if ($PSBoundParameters.ContainsKey('Target')) { $NoShortcut = $true }
 $totalSteps = if ($NoShortcut) { 3 } else { 4 }
 
 Write-Host "=== AGY监控 一键安装与更新 ===" -ForegroundColor Cyan
@@ -356,49 +358,17 @@ if ($nodeVerStr -match '^v(\d+)\.(\d+)\.(\d+)') {
     }
 }
 
-# 2. 备份并安装插件到 %USERPROFILE%\.gemini\config\plugins\agy-monitor
-$srcDir = Join-Path $PSScriptRoot "plugin"
-if (-not (Test-Path $srcDir)) {
-    throw "未找到插件源码目录: $srcDir"
+# 2. 先在独立临时目录验证，再切换插件版本。
+$liveDir = if ($PSBoundParameters.ContainsKey('Target')) {
+    $Target
+} else {
+    Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-monitor"
 }
-$liveDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-monitor"
 $backupsRoot = Join-Path $PSScriptRoot "backups"
-if (Test-Path $liveDir) {
-    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $backupDir = Join-Path $backupsRoot $stamp
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    robocopy $liveDir $backupDir /E /XD node_modules __pycache__ backups | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        throw "备份原有插件失败，退出码: $LASTEXITCODE"
-    }
-    Write-Host "[2/$totalSteps] 已备份原有插件至: $backupDir" -ForegroundColor DarkGray
-    Remove-OldBackups -BackupsRoot $backupsRoot -Kind Plugin -Keep 5
-}
-
-New-Item -ItemType Directory -Path $liveDir -Force | Out-Null
-$updateLock = Join-Path $liveDir ".update-in-progress"
-try {
-    Set-Content -LiteralPath $updateLock -Value $PID -Encoding Ascii -Force
-    robocopy $srcDir $liveDir /MIR /XD node_modules __pycache__ backups /XF .update-in-progress | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        throw "同步插件文件失败，退出码: $LASTEXITCODE"
-    }
-} finally {
-    if (Test-Path -LiteralPath $updateLock) {
-        Remove-Item -LiteralPath $updateLock -Force -ErrorAction SilentlyContinue
-    }
-}
-Write-Host "[2/$totalSteps] 插件已安装/更新至: $liveDir" -ForegroundColor Green
-
-# 3. 运行单元测试验证插件健康状态
-$testFile = Join-Path $liveDir "test\telemetry.test.mjs"
-if (Test-Path $testFile) {
-    Write-Host "[3/$totalSteps] 正在运行单元测试..." -ForegroundColor Cyan
-    & node --test $testFile
-    if ($LASTEXITCODE -ne 0) {
-        throw "单元测试失败，退出码: $LASTEXITCODE"
-    }
-}
+Write-Host "[2/$totalSteps] 正在验证待安装的插件..." -ForegroundColor Cyan
+& node (Join-Path $PSScriptRoot "scripts\install-plugin.mjs") $liveDir
+if ($LASTEXITCODE -ne 0) { throw "插件验证或安装失败，退出码: $LASTEXITCODE" }
+Write-Host "[3/$totalSteps] 插件已验证并安装到: $liveDir" -ForegroundColor Green
 
 # 4. 配置页面监控所需的调试端口参数（仅在需要时处理，不破坏原有参数与自定义启动器）
 if (-not $NoShortcut) {
