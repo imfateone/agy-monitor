@@ -197,15 +197,20 @@ export function createTelemetryController({
     const profiles = cacheModel && cacheAuto ? getCacheSurvival() : null;
     const cacheProfile = profiles && Object.hasOwn(profiles, cacheModel) ? profiles[cacheModel] : null;
     const codexQuota = !exact && prefs.showCodexQuotaInSidebar !== false ? getCodexQuota() : null;
-    const quota = await getQuota();
     const nextPrefsKey = JSON.stringify(prefs);
     if (nextPrefsKey !== prefsKey) {
       prefsKey = nextPrefsKey;
       prefsVersion++;
     }
+    // Capture the settings revision before a slow quota read can be overtaken.
+    const requestPrefsVersion = prefsVersion;
+    const needQuota = exact
+      ? prefs.enableFooterBar !== false && prefs.showQuotaInFooter !== false
+      : prefs.showQuotaInSidebar !== false;
+    const quota = needQuota ? await getQuota() : NO_QUOTA;
     return {
       conversationId: targetId,
-      revision: [boot, versionOf(data), versionOf(quota), versionOf(codexQuota), prefsVersion, JSON.stringify(cacheProfile)].join(':'),
+      revision: [boot, versionOf(data), versionOf(quota), versionOf(codexQuota), requestPrefsVersion, JSON.stringify(cacheProfile)].join(':'),
       ...data,
       ...quota,
       codexQuota,

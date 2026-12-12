@@ -1086,6 +1086,71 @@ test('Codex quota only affects enabled sidebar telemetry and its revision', asyn
   assert.equal(sidebarReads, 3);
 });
 
+test('host quota is only queried when enabled for the requesting surface', async () => {
+  const activeQuota = {
+    quotaGroups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingFraction: 0.8 }] }],
+    cloudPaygo: false,
+    quotaStatus: 'ready',
+  };
+  const codexQuota = { status: 'ready', groups: [] };
+  let prefs = { showQuotaInSidebar: false, showQuotaInFooter: false };
+  let quotaReads = 0;
+  const telemetry = createTelemetryController({
+    resolveLatest: () => '',
+    readSettings: () => prefs,
+    getQuota: async () => { quotaReads++; return activeQuota; },
+    getCodexQuota: () => codexQuota,
+  });
+
+  const sidebarOff = await telemetry('');
+  assert.deepEqual(sidebarOff.quotaGroups, []);
+  assert.equal(sidebarOff.cloudPaygo, false);
+  assert.equal(sidebarOff.quotaStatus, 'unavailable');
+  assert.equal(sidebarOff.codexQuota, codexQuota);
+  assert.equal((await telemetry('')).revision, sidebarOff.revision);
+  assert.deepEqual((await telemetry('', true)).quotaGroups, []);
+
+  prefs = { showQuotaInSidebar: false, showQuotaInFooter: true, enableFooterBar: false };
+  assert.deepEqual((await telemetry('', { exact: true, focused: true })).quotaGroups, []);
+  assert.equal(quotaReads, 0);
+
+  prefs = { ...prefs, enableFooterBar: true };
+  const sidebar = await telemetry('');
+  assert.deepEqual(sidebar.quotaGroups, []);
+  assert.notEqual(sidebar.revision, sidebarOff.revision);
+  assert.equal(quotaReads, 0);
+  const footer = await telemetry('', true);
+  assert.equal(footer.quotaGroups, activeQuota.quotaGroups);
+  assert.equal(footer.codexQuota, null);
+  assert.equal((await telemetry('')).revision, sidebar.revision);
+  assert.equal(quotaReads, 1);
+
+  prefs = { showQuotaInSidebar: true, showQuotaInFooter: false };
+  assert.deepEqual((await telemetry('', true)).quotaGroups, []);
+  const sidebarOn = await telemetry('explicit-target');
+  assert.equal(sidebarOn.quotaGroups, activeQuota.quotaGroups);
+  assert.notEqual(sidebarOn.revision, sidebar.revision);
+  assert.equal(quotaReads, 2);
+});
+
+test('a slow quota read cannot change the revision after quota is disabled', async () => {
+  const pending = Promise.withResolvers();
+  let prefs = {};
+  const telemetry = createTelemetryController({
+    resolveLatest: () => '',
+    readSettings: () => prefs,
+    getQuota: () => pending.promise,
+  });
+  const footer = telemetry('', { exact: true });
+  prefs = { showQuotaInSidebar: false };
+  const disabled = await telemetry('');
+  pending.resolve({ quotaGroups: [], cloudPaygo: true, quotaStatus: 'ready' });
+  assert.equal((await footer).cloudPaygo, true);
+  const next = await telemetry('');
+  assert.equal(next.cloudPaygo, false);
+  assert.equal(next.revision, disabled.revision);
+});
+
 test('quota requests require a local language service with an explicit port and reject redirects', async (t) => {
   const originalEnv = process.env;
   process.env = { ...originalEnv, ANTIGRAVITY_CSRF_TOKEN: 'fixture-csrf' };
